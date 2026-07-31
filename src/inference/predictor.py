@@ -1,0 +1,178 @@
+"""
+Parallel inference orchestrator — Layer 2 models via asyncio.gather.
+
+Wall clock = LSTM dominates (~6ms ONNX), NOT additive 30+60+30ms.
+ThreadPoolExecutor for CPU-bound model calls (GIL released by NumPy/ONNX).
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Optional
+
+import numpy as np
+import structlog
+
+from fraud_detection.src.inference.protocols import AnomalyScorer, GBMPredictor, SequencePredictor
+from fraud_detection.src.models.ensemble import MetaLearner
+from fraud_detection.src.models.rules_engine import HARD_BLOCK, PASS, SOFT_BLOCK, RulesEngine
+
+log = structlog.get_logger(__name__)
+
+_CPU_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fraud_model")
+
+
+class ModelRegistry:
+    """Holds all loaded models. Populated at FastAPI lifespan startup."""
+
+    def __init__(self) -> None:
+        self.lgbm: Optional[GBMPredictor] = None
+        self.lstm: Optional[SequencePredictor] = None
+        self.autoencoder: Optional[AnomalyScorer] = None
+        self.meta: Optional[MetaLearner] = None
+        self.rules: Optional[RulesEngine] = None
+        self.model_version: str = "unknown"
+
+    def is_ready(self) -> bool:
+        return all([
+            self.lgbm is not None,
+            self.lstm is not None,
+            self.autoencoder is not None,
+            self.meta is not None,
+            self.rules is not None,
+        ])
+
+
+async def score(
+    features: dict[str, float],
+    sequence: Optional[np.ndarray],
+    rail: str,
+    blocklist_hits: dict[str, bool],
+    rules_soft_count: float,
+    registry: ModelRegistry,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> dict[str, Any]:
+    """
+    Full 3-layer scoring pipeline.
+
+    Returns dict with decision, risk_score, model_scores, top_reasons.
+    """
+    t0 = time.perf_counter()
+
+    if loop is None:
+        loop = asyncio.get_event_loop()
+
+    # ── Layer 1: Rules Engine ────────────────────────────────────────────────
+    rule_action, triggered_rules = registry.rules.evaluate(
+        features, rail, blocklist_hits
+    )
+
+    if rule_action == HARD_BLOCK:
+        latency_ms = (time.perf_counter() - t0) * 1000
+        log.info("hard_block", rail=rail, latency_ms=round(latency_ms, 2))
+        return {
+            "decision": "BLOCK",
+            "risk_score": 1.0,
+            "risk_score_int": 1000,
+            "model_scores": {},
+            "rules_triggered": triggered_rules,
+            "top_reasons": [{"feature": r["reason_code"], "shap_value": 1.0, "direction": "increases_risk"}
+                            for r in triggered_rules],
+            "latency_ms": latency_ms,
+            "model_version": registry.model_version,
+            "confidence": "HIGH",
+        }
+
+    # ── Layer 2: Parallel ML models ──────────────────────────────────────────
+    feat_array = np.array([[features.get(f, 0.0) for f in registry.lgbm.feature_names]])
+
+    lgbm_task = loop.run_in_executor(
+        _CPU_POOL, _predict_lgbm, registry.lgbm, feat_array
+    )
+    lstm_task = loop.run_in_executor(
+        _CPU_POOL, _predict_lstm, registry.lstm, sequence
+    )
+    ae_task = loop.run_in_executor(
+        _CPU_POOL, _predict_ae, registry.autoencoder, features
+    )
+
+    lgbm_score, lstm_score, ae_score = await asyncio.gather(
+        lgbm_task, lstm_task, ae_task
+    )
+
+    # ── Layer 3: Meta-learner + calibration ──────────────────────────────────
+    user_cold_start = float(features.get("user_is_cold_start", 0.0))
+    prob, risk_int, decision = registry.meta.predict_single(
+        lgbm=lgbm_score,
+        xgb=lgbm_score,       # XGBoost separate model — reuse LGBM if absent
+        catboost=lgbm_score,
+        lstm=lstm_score,
+        ae=ae_score,
+        isoforest=ae_score,
+        rules_soft_count=rules_soft_count,
+        user_is_cold_start=user_cold_start,
+    )
+
+    # Override ALLOW → REVIEW if rules returned SOFT_BLOCK
+    if rule_action == SOFT_BLOCK and decision == "ALLOW":
+        decision = "REVIEW"
+
+    # ── SHAP explanations (TreeSHAP, ~2ms) ───────────────────────────────────
+    top_reasons = []
+    try:
+        top_reasons = registry.lgbm.explain(features, top_n=5)
+    except Exception as e:
+        log.warning("shap_failed", error=str(e))
+
+    latency_ms = (time.perf_counter() - t0) * 1000
+    log.info(
+        "scored",
+        rail=rail,
+        decision=decision,
+        risk_score=round(prob, 4),
+        latency_ms=round(latency_ms, 2),
+    )
+
+    return {
+        "decision": decision,
+        "risk_score": round(prob, 6),
+        "risk_score_int": risk_int,
+        "model_scores": {
+            "lightgbm": round(lgbm_score, 4),
+            "lstm": round(lstm_score, 4),
+            "autoencoder": round(ae_score, 4),
+        },
+        "rules_triggered": triggered_rules,
+        "top_reasons": top_reasons,
+        "latency_ms": round(latency_ms, 2),
+        "model_version": registry.model_version,
+        "confidence": "HIGH",
+    }
+
+
+# ── CPU-bound model wrappers (run in ThreadPoolExecutor) ─────────────────────
+
+def _predict_lgbm(model: GBMPredictor, X: np.ndarray) -> float:
+    try:
+        return float(model.predict(X)[0])
+    except Exception:
+        return 0.5
+
+
+def _predict_lstm(predictor: Optional[SequencePredictor], sequence: Optional[np.ndarray]) -> float:
+    if predictor is None or sequence is None:
+        return 0.5
+    try:
+        return predictor.predict(sequence)
+    except Exception:
+        return 0.5
+
+
+def _predict_ae(scorer: Optional[AnomalyScorer], features: dict[str, float]) -> float:
+    if scorer is None:
+        return 0.5
+    try:
+        return scorer.score_single(features)
+    except Exception:
+        return 0.5

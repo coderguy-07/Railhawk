@@ -1,0 +1,242 @@
+"""
+3-Tier Feature Store.
+
+Tier 1 — Redis live PIPELINE: velocity counters, novelty flags. ~8ms.
+Tier 2 — Redis lookup (batch-precomputed daily): entity profiles. ~5ms.
+Tier 3 — Parquet offline: training point-in-time snapshots. N/A online.
+
+Fail-open: Redis timeout/error → return zero-velocity defaults + LOW confidence.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import structlog
+from redis.asyncio import Redis, RedisError
+
+log = structlog.get_logger(__name__)
+
+# ── Tier 2 key patterns ───────────────────────────────────────────────────────
+
+T2_KEY_USER          = "user:{customer_id}:profile"
+T2_KEY_AGENT         = "agent:{agent_id}:risk"
+T2_KEY_DEVICE        = "device:{device_id}:signals"
+T2_KEY_BENEFICIARY   = "beneficiary:{bene_id}:profile"
+T2_KEY_MERCHANT      = "merchant:{merchant_id}:signals"
+T2_KEY_BIN           = "bin:{bin_code}:signals"
+
+# Blocklist keys (O(1) SISMEMBER)
+BL_CARD_HASH         = "blocklist:card_hash"
+BL_MERCHANT_ID       = "blocklist:merchant_id"
+BL_IP_HASH           = "blocklist:ip"
+BL_AGENT_ID          = "blocklist:agent_id"
+BL_AADHAAR_HASH      = "blocklist:aadhaar"
+BL_DEVICE_HASH       = "blocklist:device"
+
+# Cross-rail unified risk
+CROSS_RAIL_KEY       = "user:{aadhaar_hash}:unified_risk"
+
+
+# ── Default feature values (fail-open path) ───────────────────────────────────
+
+@dataclass
+class FeatureDefaults:
+    @staticmethod
+    def zero_velocity() -> dict[str, float]:
+        """Safe defaults when Redis is unavailable. Returns 0 for all velocity features."""
+        return {
+            "card_txn_count_30s": 0.0, "card_txn_count_1m": 0.0, "card_txn_count_5m": 0.0,
+            "card_txn_count_15m": 0.0, "card_txn_count_30m": 0.0, "card_txn_count_1h": 0.0,
+            "card_txn_count_2h": 0.0, "card_txn_count_4h": 0.0, "card_txn_count_8h": 0.0,
+            "card_txn_count_12h": 0.0, "card_txn_count_24h": 0.0, "card_txn_count_48h": 0.0,
+            "card_txn_count_7d": 0.0, "card_txn_count_30d": 0.0,
+            "card_amount_sum_1h": 0.0, "card_amount_sum_24h": 0.0,
+            "card_amount_max_1h": 0.0, "card_amount_max_24h": 0.0,
+            "card_amount_std_1h": 0.0, "card_amount_std_24h": 0.0,
+            "card_unique_merchants_24h": 0.0,
+            "user_txn_count_1h": 0.0, "user_txn_count_24h": 0.0,
+            "user_amount_sum_1h": 0.0, "user_amount_sum_24h": 0.0,
+            "agent_txn_count_1h": 0.0, "agent_txn_count_24h": 0.0,
+            "agent_unique_customers_1h": 0.0,
+        }
+
+    @staticmethod
+    def empty_profile() -> dict[str, Any]:
+        return {
+            "amount_avg_30d": 0.0, "amount_std_30d": 0.0,
+            "last_txn_ts": None, "last_cp_lat": None, "last_cp_lon": None,
+            "account_age_days": 0, "txn_count_30d": 0,
+        }
+
+
+# ── Tier 1: live pipeline (velocity read — see velocity.py for increment) ─────
+
+class Tier1Store:
+    def __init__(self, redis: Redis) -> None:
+        self._r = redis
+
+    async def fetch_velocity_pipeline(
+        self,
+        keys: list[str],
+    ) -> list[Optional[bytes]]:
+        """Single PIPELINE call for all Tier 1 keys. ~8ms for 50+ keys."""
+        async with self._r.pipeline(transaction=False) as pipe:
+            for key in keys:
+                pipe.get(key)
+            results = await pipe.execute()
+        return results
+
+    async def is_blocklisted(
+        self,
+        card_hash: Optional[str] = None,
+        merchant_id: Optional[str] = None,
+        ip_hash: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        aadhaar_hash: Optional[str] = None,
+        device_hash: Optional[str] = None,
+    ) -> dict[str, bool]:
+        async with self._r.pipeline(transaction=False) as pipe:
+            if card_hash:
+                pipe.sismember(BL_CARD_HASH, card_hash)
+            if merchant_id:
+                pipe.sismember(BL_MERCHANT_ID, merchant_id)
+            if ip_hash:
+                pipe.sismember(BL_IP_HASH, ip_hash)
+            if agent_id:
+                pipe.sismember(BL_AGENT_ID, agent_id)
+            if aadhaar_hash:
+                pipe.sismember(BL_AADHAAR_HASH, aadhaar_hash)
+            if device_hash:
+                pipe.sismember(BL_DEVICE_HASH, device_hash)
+            results = await pipe.execute()
+
+        keys_checked = []
+        if card_hash:
+            keys_checked.append("card")
+        if merchant_id:
+            keys_checked.append("merchant")
+        if ip_hash:
+            keys_checked.append("ip")
+        if agent_id:
+            keys_checked.append("agent")
+        if aadhaar_hash:
+            keys_checked.append("aadhaar")
+        if device_hash:
+            keys_checked.append("device")
+
+        return dict(zip(keys_checked, [bool(r) for r in results]))
+
+
+# ── Tier 2: batch-precomputed profiles ────────────────────────────────────────
+
+class Tier2Store:
+    def __init__(self, redis: Redis) -> None:
+        self._r = redis
+
+    async def fetch_profiles(
+        self,
+        customer_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        device_id: Optional[str] = None,
+        bene_id: Optional[str] = None,
+        merchant_id: Optional[str] = None,
+        bin_code: Optional[str] = None,
+    ) -> dict[str, dict]:
+        """Single PIPELINE call for all entity profiles. ~5ms."""
+        key_map: dict[str, str] = {}
+        if customer_id:
+            key_map["user"] = T2_KEY_USER.format(customer_id=customer_id)
+        if agent_id:
+            key_map["agent"] = T2_KEY_AGENT.format(agent_id=agent_id)
+        if device_id:
+            key_map["device"] = T2_KEY_DEVICE.format(device_id=device_id)
+        if bene_id:
+            key_map["beneficiary"] = T2_KEY_BENEFICIARY.format(bene_id=bene_id)
+        if merchant_id:
+            key_map["merchant"] = T2_KEY_MERCHANT.format(merchant_id=merchant_id)
+        if bin_code:
+            key_map["bin"] = T2_KEY_BIN.format(bin_code=bin_code)
+
+        if not key_map:
+            return {}
+
+        async with self._r.pipeline(transaction=False) as pipe:
+            for key in key_map.values():
+                pipe.hgetall(key)
+            raw_results = await pipe.execute()
+
+        profiles: dict[str, dict] = {}
+        for entity, raw in zip(key_map.keys(), raw_results):
+            if raw:
+                profiles[entity] = {
+                    k.decode() if isinstance(k, bytes) else k:
+                    v.decode() if isinstance(v, bytes) else v
+                    for k, v in raw.items()
+                }
+            else:
+                profiles[entity] = FeatureDefaults.empty_profile()
+
+        return profiles
+
+    async def get_cross_rail_risk(self, aadhaar_hash: str) -> dict:
+        raw = await self._r.hgetall(CROSS_RAIL_KEY.format(aadhaar_hash=aadhaar_hash))
+        if not raw:
+            return {"risk_level": "NORMAL", "triggered_rail": None}
+        return {
+            k.decode() if isinstance(k, bytes) else k:
+            v.decode() if isinstance(v, bytes) else v
+            for k, v in raw.items()
+        }
+
+
+# ── Combined feature store (used by inference predictor) ─────────────────────
+
+class FeatureStore:
+    """
+    Orchestrates Tier 1 + Tier 2 fetches.
+    Returns (features_dict, confidence) where confidence = HIGH | LOW.
+    LOW means Redis was unavailable — zero-velocity defaults used.
+    """
+
+    def __init__(self, redis: Redis, timeout_seconds: float = 0.018) -> None:
+        self._tier1 = Tier1Store(redis)
+        self._tier2 = Tier2Store(redis)
+        self._timeout = timeout_seconds
+
+    async def fetch(
+        self,
+        customer_id: str,
+        card_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        device_id: Optional[str] = None,
+        bene_id: Optional[str] = None,
+        merchant_id: Optional[str] = None,
+        bin_code: Optional[str] = None,
+        aadhaar_hash: Optional[str] = None,
+        txn_ts_epoch: Optional[float] = None,
+    ) -> tuple[dict[str, Any], str]:
+        import asyncio
+        try:
+            async with asyncio.timeout(self._timeout):
+                # Tier 2: entity profiles
+                profiles = await self._tier2.fetch_profiles(
+                    customer_id=customer_id,
+                    agent_id=agent_id,
+                    device_id=device_id,
+                    bene_id=bene_id,
+                    merchant_id=merchant_id,
+                    bin_code=bin_code,
+                )
+
+                # Cross-rail unified risk
+                cross_rail = {}
+                if aadhaar_hash:
+                    cross_rail = await self._tier2.get_cross_rail_risk(aadhaar_hash)
+
+                return {**profiles, "cross_rail": cross_rail}, "HIGH"
+
+        except (RedisError, TimeoutError, asyncio.TimeoutError) as e:
+            log.warning("feature_store_miss", error=str(e))
+            return FeatureDefaults.zero_velocity(), "LOW"

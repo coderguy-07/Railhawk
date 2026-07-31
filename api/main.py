@@ -1,0 +1,184 @@
+"""
+FastAPI inference server — iServeU Fraud Detection.
+
+Middleware stack (order matters):
+  TrustedHost → RequestID → LatencyLog → Auth → RateLimit → Timeout
+
+Model loading: ThreadPoolExecutor at lifespan startup (non-blocking).
+Redis: ConnectionPool with 10ms socket timeout + fail-open pattern.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import structlog
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from prometheus_client import make_asgi_app
+from redis.asyncio import ConnectionPool, Redis
+
+from fraud_detection.api.routes import health, metrics, transaction
+from fraud_detection.src.features.enrichment import MaxMindClient
+from fraud_detection.src.features.store import FeatureStore
+from fraud_detection.src.inference.predictor import ModelRegistry
+from fraud_detection.src.models.autoencoder import AutoencoderScorer
+from fraud_detection.src.models.ensemble import MetaLearner
+from fraud_detection.src.models.lightgbm_model import LightGBMFraudModel
+from fraud_detection.src.models.lstm_model import LSTMONNXPredictor
+from fraud_detection.src.models.rules_engine import RulesEngine
+
+log = structlog.get_logger(__name__)
+
+ARTIFACT_DIR = Path(os.getenv("ARTIFACT_DIR", "fraud_detection/mlruns/artifacts"))
+RULES_PATH = Path(os.getenv("RULES_PATH", "fraud_detection/configs/fraud_rules.yaml"))
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+API_KEYS = set(os.getenv("API_KEYS", "dev_key_1").split(","))
+MODEL_VERSION = os.getenv("MODEL_VERSION", "0.0.0-dev")
+
+
+# ── Application state (attached to app.state) ─────────────────────────────────
+
+class AppState:
+    registry: ModelRegistry
+    feature_store: FeatureStore
+    maxmind: MaxMindClient
+    redis: Redis
+
+
+# ── Lifespan ─────────────────────────────────────────────────────────────────
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    state = AppState()
+    registry = ModelRegistry()
+    registry.model_version = MODEL_VERSION
+
+    # Redis pool
+    pool = ConnectionPool.from_url(
+        REDIS_URL,
+        max_connections=50,
+        socket_timeout=0.010,          # 10ms hard timeout per command
+        socket_connect_timeout=0.500,
+        decode_responses=False,
+    )
+    redis = Redis(connection_pool=pool)
+    state.redis = redis
+
+    # Feature store + MaxMind
+    state.feature_store = FeatureStore(redis, timeout_seconds=0.018)
+    state.maxmind = MaxMindClient(
+        redis=redis,
+        account_id=os.getenv("MAXMIND_ACCOUNT_ID"),
+        license_key=os.getenv("MAXMIND_LICENSE_KEY"),
+    )
+
+    # Rules engine (loaded from YAML)
+    registry.rules = RulesEngine(RULES_PATH)
+
+    # Load ML models in background thread pool (non-blocking)
+    loop = asyncio.get_event_loop()
+
+    def _load_models() -> None:
+        lgbm_path = ARTIFACT_DIR / "lightgbm_unified.txt"
+        lstm_path = ARTIFACT_DIR / "lstm.onnx"
+        ae_path = ARTIFACT_DIR / "autoencoder.pt"
+        meta_path = ARTIFACT_DIR / "meta_learner.json"
+
+        if lgbm_path.exists():
+            registry.lgbm = LightGBMFraudModel.load(lgbm_path)
+            log.info("lgbm_loaded")
+        if lstm_path.exists():
+            registry.lstm = LSTMONNXPredictor.load(lstm_path)
+            log.info("lstm_loaded")
+        if ae_path.exists():
+            registry.autoencoder = AutoencoderScorer.load(ae_path)
+            log.info("autoencoder_loaded")
+        if meta_path.exists():
+            registry.meta = MetaLearner.load(meta_path)
+            log.info("meta_learner_loaded")
+
+    await loop.run_in_executor(None, _load_models)
+    state.registry = registry
+
+    app.state.app_state = state
+    log.info("startup_complete", models_ready=registry.is_ready())
+
+    yield
+
+    await redis.aclose()
+    log.info("shutdown_complete")
+
+
+# ── App ───────────────────────────────────────────────────────────────────────
+
+app = FastAPI(
+    title="iServeU Fraud Detection API",
+    version="0.1.0",
+    docs_url="/docs",
+    redoc_url=None,
+    lifespan=lifespan,
+)
+
+# Middleware (order: outermost first — applied innermost first in execution)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next) -> Response:
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+@app.middleware("http")
+async def latency_logging_middleware(request: Request, call_next) -> Response:
+    import time
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    latency_ms = (time.perf_counter() - t0) * 1000
+    log.info("http_request", path=request.url.path, latency_ms=round(latency_ms, 2),
+             status=response.status_code)
+    return response
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next) -> Response:
+    # Skip auth for health checks and metrics
+    if request.url.path in ("/health/live", "/health/ready", "/metrics"):
+        return await call_next(request)
+
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=401, content={"detail": "Missing Bearer token"})
+
+    token = auth[7:]
+    if token not in API_KEYS:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=401, content={"detail": "Invalid API key"})
+
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def timeout_middleware(request: Request, call_next) -> Response:
+    try:
+        async with asyncio.timeout(0.200):   # hard 200ms cutoff
+            return await call_next(request)
+    except asyncio.TimeoutError:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=504, content={"detail": "Scoring timeout"})
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+app.include_router(transaction.router, prefix="/v1")
+app.include_router(health.router)
+
+# Prometheus metrics endpoint
+metrics_app = make_asgi_app()
+app.mount("/metrics", metrics_app)

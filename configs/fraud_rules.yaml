@@ -1,0 +1,202 @@
+# Fraud Rules Engine — iServeU Multi-Rail
+# Hotpatch: reload on SIGHUP (no redeploy needed)
+# Format: rules loaded in order; first HARD_BLOCK wins.
+# SOFT_BLOCK → routes to REVIEW queue (not immediate block).
+
+rules:
+
+  # ── AEPS: Ghost transaction detection ──────────────────────────────────────
+  - id: aeps_ghost_txn
+    enabled: true
+    rail: aeps
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: session_duration_seconds, operator: lt, threshold: 10}
+        - {field: biometric_quality_score, operator: gte, threshold: 99.5}
+        - {field: biometric_attempt_count, operator: eq, threshold: 1}
+    action: HARD_BLOCK
+    reason_code: AEPS_001
+    description: "Ghost transaction — canned fingerprint template replay"
+
+  # ── AEPS: Agent high throughput ────────────────────────────────────────────
+  - id: aeps_agent_high_throughput
+    enabled: true
+    rail: aeps
+    condition:
+      type: single
+      field: agent_txn_count_1h
+      operator: gt
+      threshold: 30
+    action: SOFT_BLOCK
+    reason_code: AGT_001
+    description: "Agent velocity anomaly — >30 AEPS transactions per hour"
+
+  # ── AEPS: Agent unique customers anomaly ───────────────────────────────────
+  - id: aeps_agent_unique_customers
+    enabled: true
+    rail: aeps
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: agent_unique_customers_1h, operator: gt, threshold: 20}
+        - {field: agent_txn_count_1h, operator: gt, threshold: 15}
+    action: SOFT_BLOCK
+    reason_code: AGT_002
+    description: "Agent serving suspiciously high unique customer count per hour"
+
+  # ── Velocity: Card transactions per minute ─────────────────────────────────
+  - id: velocity_card_per_minute
+    enabled: true
+    condition:
+      type: single
+      field: card_txn_count_1m
+      operator: gt
+      threshold: 5
+    action: HARD_BLOCK
+    reason_code: VEL_001
+    segment_overrides:
+      - segment: corporate_cards
+        threshold: 20
+    description: "Card velocity breach — >5 transactions in 1 minute"
+
+  # ── Velocity: Card transactions per 30 seconds (BIN attack) ───────────────
+  - id: velocity_card_per_30s
+    enabled: true
+    condition:
+      type: single
+      field: card_txn_count_30s
+      operator: gt
+      threshold: 3
+    action: HARD_BLOCK
+    reason_code: VEL_002
+    description: "BIN attack pattern — >3 card transactions in 30 seconds"
+
+  # ── Geolocation: Impossible travel ────────────────────────────────────────
+  - id: impossible_travel
+    enabled: true
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: txn_implied_speed_kmh, operator: gt, threshold: 900}
+        - {field: days_since_last_txn, operator: lt, threshold: 0.0042}  # < 6 min
+    action: SOFT_BLOCK   # SOFT not HARD — VPN can cause false positives
+    reason_code: GEO_001
+    description: "Impossible travel — implied speed > 900 km/h"
+
+  # ── Cross-rail: User blocked on any rail ──────────────────────────────────
+  - id: cross_rail_blocked_user
+    enabled: true
+    condition:
+      type: single
+      field: cross_rail_risk_level
+      operator: eq
+      threshold: 1.0   # 1.0 = HIGH (BLOCK on another rail)
+    action: HARD_BLOCK
+    reason_code: CROSS_001
+    description: "User blocked on another rail — cross-rail risk elevation"
+
+  # ── Cross-rail: User under WATCH on another rail ──────────────────────────
+  - id: cross_rail_watch_user
+    enabled: true
+    condition:
+      type: single
+      field: cross_rail_risk_level
+      operator: eq
+      threshold: 0.5   # 0.5 = WATCH
+    action: SOFT_BLOCK
+    reason_code: CROSS_002
+    description: "User under watch on another rail"
+
+  # ── Blocklist checks (handled in code, not YAML) ──────────────────────────
+  # card_hash, merchant_id, ip, agent_id, aadhaar, device
+  # These are O(1) Redis SISMEMBER — checked before YAML rules
+
+  # ── DMT: Structuring pattern ──────────────────────────────────────────────
+  - id: dmt_structuring
+    enabled: true
+    rail: dmt
+    condition:
+      type: single
+      field: dmt_structuring_flag
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: DMT_001
+    description: "DMT structuring — amount just below ₹1L PMLA threshold"
+
+  # ── Device: Multi-agent / cloned device ───────────────────────────────────
+  - id: device_multi_agent
+    enabled: true
+    condition:
+      type: single
+      field: device_multi_agent_flag
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: DEV_001
+    description: "Device used by multiple agents in 7 days — possible cloned device"
+
+  # ── Amount: Extremely large transaction (relative to user baseline) ────────
+  - id: amount_10x_user_avg
+    enabled: true
+    condition:
+      type: single
+      field: amount_to_user_avg_ratio
+      operator: gt
+      threshold: 10.0
+    action: SOFT_BLOCK
+    reason_code: AMT_001
+    description: "Transaction >10x user's 30-day average amount"
+
+  # ── UPI: New receiver VPA + high amount ───────────────────────────────────
+  - id: upi_new_vpa_high_amount
+    enabled: true
+    rail: upi
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: vpa_receiver_is_new, operator: eq, threshold: 1.0}
+        - {field: amount_inr, operator: gt, threshold: 50000}
+    action: SOFT_BLOCK
+    reason_code: UPI_001
+    description: "New UPI receiver VPA (<7 days) receiving >₹50,000"
+
+  # ── Cards: CVV mismatch + high amount ─────────────────────────────────────
+  - id: card_cvv_mismatch_high_amount
+    enabled: true
+    rail: cards
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: cvv_mismatch_flag, operator: eq, threshold: 1.0}
+        - {field: amount_inr, operator: gt, threshold: 25000}
+    action: HARD_BLOCK
+    reason_code: CARD_001
+    description: "CVV mismatch on high-value card transaction"
+
+  # ── Cards: No 3DS on high-value ecommerce ────────────────────────────────
+  - id: card_no_3ds_ecommerce
+    enabled: true
+    rail: cards
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: three_ds_absent, operator: eq, threshold: 1.0}
+        - {field: amount_inr, operator: gt, threshold: 50000}
+        - {field: channel_encoded, operator: eq, threshold: 7}  # 7 = ecommerce
+    action: SOFT_BLOCK
+    reason_code: CARD_002
+    description: "High-value ecommerce without 3DS authentication"
+
+# ── Segment definitions ───────────────────────────────────────────────────────
+segments:
+  corporate_cards:
+    description: "Corporate card BIN ranges with higher velocity tolerance"
+    bin_prefixes: ["411111", "422222"]  # placeholder — replace with real corporate BINs

@@ -1,0 +1,195 @@
+# Fraud Detection — iServeU ML Platform
+
+> Enterprise-grade, multi-rail fraud detection system for AEPS · UPI · DMT · Cards.  
+> 600K transactions/day · P95 < 100ms end-to-end · RBI + PCI-DSS compliant.
+
+---
+
+## Documentation
+
+| Document | Description |
+|----------|-------------|
+| [Architecture](docs/architecture.md) | 3-layer decision engine, feature store tiers, latency budget |
+| [Feature Catalog](docs/features.md) | 466 features across 9 layers, Redis key schema, training-serving parity |
+| [Model Reference](docs/models.md) | LightGBM, LSTM-ONNX, Autoencoder, GNN, Meta-learner |
+| [Training Guide](docs/training.md) | Temporal splits, Optuna HPO, evaluation gates, MLflow |
+| [API Reference](docs/api-reference.md) | Endpoint schemas, auth, error codes, latency SLAs |
+| [Compliance](docs/compliance.md) | PCI-DSS, RBI, Aadhaar Act §29, data localisation |
+| [Operations](docs/operations.md) | Docker stack, deployment, monitoring, runbooks |
+| [Data Sources](docs/data.md) | Schema, synthetic generator, external datasets, cleaning |
+
+---
+
+## System Overview
+
+```
+POST /v1/transaction/score  (< 100ms P95)
+          │
+          ▼
+┌─────────────────────────────────────────────┐
+│  LAYER 1: RULES ENGINE  (< 1ms)             │
+│  YAML hotpatch · blocklist · velocity        │
+│  HARD_BLOCK → return immediately             │
+└──────────────────┬──────────────────────────┘
+                   │ PASS
+     ┌─────────────┼─────────────┐
+     ▼             ▼             ▼   asyncio.gather
+┌──────────┐ ┌──────────┐ ┌──────────────┐
+│ LightGBM │ │   LSTM   │ │ Autoencoder  │
+│ per-rail │ │ ONNX RT  │ │ legit-only   │
+│ TreeSHAP │ │ ~6ms CPU │ │ anomaly score│
+└────┬─────┘ └────┬─────┘ └─────┬────────┘
+     └────────────┼─────────────┘
+                  ▼
+┌─────────────────────────────────────────────┐
+│  LAYER 3: META-LEARNER  (< 2ms)             │
+│  LR stacking → Isotonic calibration         │
+│  risk_score 0–1000 → ALLOW/REVIEW/BLOCK     │
+└─────────────────────────────────────────────┘
+          │
+          ├─── Background: SHAP + audit → PostgreSQL
+          └─── Background: GNN ring detection (async)
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- Python 3.11+
+- Docker 24+ and Docker Compose v2
+- Redis 7.2, PostgreSQL 16 (via Docker)
+
+### Local Stack
+
+```bash
+# 1. Clone and install
+pip install -e "fraud_detection[dev]"
+
+# 2. Start infrastructure
+docker compose -f fraud_detection/infra/docker/docker-compose.yml up -d
+
+# 3. Verify health
+curl http://localhost:8000/health/ready
+
+# 4. Score a transaction
+curl -X POST http://localhost:8000/v1/transaction/score \
+  -H "Authorization: Bearer dev_key_1" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "transaction_id": "txn_test_001",
+    "timestamp_utc": "2026-07-30T10:00:00Z",
+    "rail": "upi",
+    "channel": "upi_push",
+    "amount_inr": "5000.00",
+    "currency_code": "INR",
+    "customer_id_hash": "a1b2c3d4e5f6...",
+    "merchant_id": "merch_001",
+    "merchant_country": "IN",
+    "vpa_sender_hash": "abc123...",
+    "vpa_receiver_hash": "def456..."
+  }'
+```
+
+### Generate Synthetic Data
+
+```bash
+python -m fraud_detection.src.data.generator \
+  --n_transactions 1000000 \
+  --output fraud_detection/data/synthetic/txns.parquet \
+  --seed 42
+```
+
+### Train Models
+
+```bash
+python -m fraud_detection.src.training.trainer \
+  --config fraud_detection/configs/model_config.yaml \
+  --rail upi
+```
+
+---
+
+## Per-Rail Model Stack
+
+| Rail | Primary GBM | Sequence | Anomaly | Key Fraud Patterns |
+|------|-------------|----------|---------|-------------------|
+| **UPI** | LightGBM-UPI | LSTM-15txn | Autoencoder | SIM swap, phishing QR, screen share |
+| **AEPS** | LightGBM-AEPS | — | Biometric AE | Ghost txn, rogue agent, fingerprint clone |
+| **DMT** | LightGBM-DMT | LSTM-10txn | IsoForest | Mule accounts, structuring ₹97K–99K |
+| **Cards** | LightGBM-Cards | LSTM-20txn | Autoencoder | CNP, BIN attack, skimming |
+
+---
+
+## Performance Targets
+
+| Metric | Target | Alert Threshold |
+|--------|--------|-----------------|
+| Fraud catch rate | ≥ 75% | < 70% → P1 |
+| False positive rate | ≤ 2% | > 2.5% → P2 |
+| Fraud amount caught | ≥ 80% ₹ | < 74% → P1 |
+| P95 API latency | < 100ms | > 100ms → P1 |
+| Model AUC-PR | > 0.85 | < 0.80 → retrain |
+| Score PSI | < 0.10 | > 0.20 → retrain |
+
+---
+
+## Project Structure
+
+```
+fraud_detection/
+├── src/
+│   ├── data/           # Schema, generator, loader, cleaner
+│   ├── features/       # 9-layer feature pipeline + Redis store
+│   ├── models/         # LightGBM, LSTM, AE, GNN, ensemble
+│   ├── training/       # Splitter, evaluator, Optuna optimizer
+│   ├── inference/      # Parallel predictor + model protocols
+│   ├── cross_rail/     # Unified risk store + propagator
+│   └── monitoring/     # PSI drift detector
+├── api/
+│   ├── main.py         # FastAPI app with lifespan model loading
+│   └── routes/         # /v1/transaction/score, /health/*
+├── configs/
+│   └── fraud_rules.yaml  # YAML hotpatch rules (reload on SIGHUP)
+├── infra/
+│   ├── docker/         # Multi-stage Dockerfile + docker-compose
+│   ├── postgres/       # Schema + indexes
+│   └── prometheus/     # Scrape config + alert rules
+├── docs/               # This documentation
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   └── load/           # k6 latency SLA tests
+└── notebooks/          # EDA, feature exploration, evaluation
+```
+
+---
+
+## Tech Stack
+
+| Layer | Library | Version |
+|-------|---------|---------|
+| ML — tabular | lightgbm | ≥ 4.3 |
+| ML — sequence | pytorch + onnxruntime | ≥ 2.3 / ≥ 1.18 |
+| ML — graph | torch-geometric | ≥ 2.5 |
+| HPO | optuna | ≥ 3.6 |
+| Serving | fastapi + uvicorn[uvloop] | ≥ 0.111 |
+| Feature store | redis[asyncio] | ≥ 5.0 |
+| Database | asyncpg | ≥ 0.29 |
+| Experiment tracking | mlflow | ≥ 2.15 |
+| Drift monitoring | evidently | ≥ 0.4 |
+| Observability | prometheus-client + structlog | latest |
+
+See [requirements.txt](requirements.txt) for pinned versions.
+
+---
+
+## Compliance Summary
+
+- **PCI-DSS**: No raw PAN in any feature, log, or artifact. `card_token` (tokenized), `bin_8`, `pan_last4` only.
+- **Aadhaar Act §29**: Raw biometric never stored or processed. AEPS uses UIDAI-returned quality metadata (match score, attempt count, session duration) only.
+- **RBI**: 8-year audit retention (PMLA), 3-year SHAP retention (customer dispute window), quarterly FRMC model review.
+- **Data localisation**: All compute and storage in `ap-south-1` (India).
+
+See [Compliance](docs/compliance.md) for full details.

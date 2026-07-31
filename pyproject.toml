@@ -1,0 +1,108 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fraud-detection"
+version = "0.1.0"
+description = "Enterprise fraud detection — iServeU multi-rail (UPI/AEPS/DMT/Cards/Loans)"
+requires-python = ">=3.11"
+dependencies = [
+    # Data
+    "polars>=0.20.0",
+    "pandas>=2.0.0",
+    "pyarrow>=14.0.0",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+
+    # Schema + validation
+    "pydantic>=2.5.0",
+
+    # ML — tabular
+    "lightgbm>=4.2.0",
+    "xgboost>=2.0.0",
+    "catboost>=1.2.0",
+    "scikit-learn>=1.4.0",
+    "imbalanced-learn>=0.11.0",
+
+    # ML — sequence + anomaly
+    "torch>=2.1.0",
+    "onnxruntime>=1.17.0",
+
+    # ML — graph (GNN fraud ring detection)
+    "torch-geometric>=2.4.0",
+
+    # Explainability
+    "shap>=0.44.0",
+
+    # HPO
+    "optuna>=3.5.0",
+    "optuna-integration[mlflow]>=3.5.0",
+
+    # Experiment tracking
+    "mlflow>=2.10.0",
+
+    # Serving
+    "fastapi>=0.109.0",
+    "uvicorn[standard]>=0.27.0",          # includes uvloop + httptools
+
+    # Feature store
+    "redis[asyncio]>=5.0.0",
+
+    # Database
+    "asyncpg>=0.29.0",
+
+    # HTTP client (MaxMind, GST API enrichment)
+    "aiohttp>=3.9.0",
+
+    # Drift monitoring
+    "evidently>=0.4.0",
+
+    # Observability
+    "prometheus-client>=0.19.0",
+    "structlog>=24.1.0",
+
+    # Utilities
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.1",
+    "click>=8.1.0",
+    "tenacity>=8.2.0",                     # retry logic for external calls
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=4.1.0",
+    "httpx>=0.26.0",                       # FastAPI test client
+    "faker>=22.0.0",
+    "ruff>=0.2.0",
+    "mypy>=1.8.0",
+]
+kafka = [
+    "aiokafka>=0.10.0",
+]
+
+[project.scripts]
+fraud-generate = "fraud_detection.src.data.generator:main"
+fraud-train    = "fraud_detection.src.training.trainer:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["fraud_detection"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "S", "B"]
+ignore = ["S101"]   # assert OK in tests
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

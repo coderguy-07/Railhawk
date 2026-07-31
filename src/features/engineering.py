@@ -1,0 +1,351 @@
+"""
+Master feature engineering pipeline.
+
+Entry point for BOTH online inference and offline training.
+Dispatches to per-rail and per-entity feature modules.
+Returns flat dict[str, float] — all 466 features (minus pruned after Step 0).
+
+Online path (async): feature store → sub-modules → flat dict
+Offline path (batch): polars DataFrame row → sub-modules → flat dict
+"""
+from __future__ import annotations
+
+import math
+import time
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fraud_detection.src.data.schema import TransactionScoreRequest
+from fraud_detection.src.features.aeps import compute_aeps_features
+from fraud_detection.src.features.agent import compute_agent_risk_features
+from fraud_detection.src.features.behavioral import (
+    compute_agent_behavioral_features,
+    compute_behavioral_features,
+    compute_beneficiary_behavioral_features,
+    compute_device_behavioral_features,
+)
+from fraud_detection.src.features.cross_entity import fetch_pair_features
+from fraud_detection.src.features.device import compute_device_features
+from fraud_detection.src.features.dmt import compute_dmt_features
+from fraud_detection.src.features.geolocation import compute_geo_features
+from fraud_detection.src.features.upi import compute_upi_features
+
+
+# ── Shared feature helpers (used by both online and offline paths) ────────────
+
+def _compute_amount_patterns(amount: float) -> dict[str, float]:
+    return {
+        "amount_round_1k": 1.0 if amount % 1000 == 0 else 0.0,
+        "amount_round_10k": 1.0 if amount % 10000 == 0 else 0.0,
+        "amount_cents_pattern": 1.0 if amount % 1 == 0 else 0.0,
+    }
+
+
+def _compute_time_features(ts: datetime) -> dict[str, float]:
+    hour_ist = (ts.hour + 5) % 24  # approximate IST (UTC+5:30)
+    day_of_week = ts.weekday()
+    return {
+        "hour_of_day": float(hour_ist),
+        "day_of_week": float(day_of_week),
+        "is_weekend": 1.0 if day_of_week >= 5 else 0.0,
+        "is_odd_hours": 1.0 if hour_ist < 6 or hour_ist >= 23 else 0.0,
+        "is_month_end": 1.0 if ts.day >= 28 else 0.0,
+        "is_salary_day": 1.0 if ts.day in (1, 2, 3, 28, 29, 30, 31) else 0.0,
+    }
+
+
+# ── Base transaction features (Layer 1 — no Redis needed) ─────────────────────
+
+def compute_base_features(req: TransactionScoreRequest) -> dict[str, float]:
+    ts = req.timestamp_utc
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+
+    features: dict[str, float] = {
+        "amount_inr": float(req.amount_inr),
+        "amount_log": math.log1p(float(req.amount_inr)),
+    }
+    features.update(_compute_time_features(ts))
+
+    # Rail encoding (categorical → int for tree models)
+    rail_map = {"upi": 0, "aeps": 1, "dmt": 2, "cards": 3, "loans": 4, "utility": 5}
+    channel_map = {
+        "upi_collect": 0, "upi_push": 1, "aeps_withdrawal": 2, "aeps_balance": 3,
+        "dmt_transfer": 4, "card_present": 5, "card_not_present": 6, "ecommerce": 7,
+        "atm": 8, "recurring": 9, "loan_disbursement": 10, "loan_repayment": 11,
+        "utility_payment": 12,
+    }
+    features["rail_encoded"] = float(rail_map.get(req.rail, -1))
+    features["channel_encoded"] = float(channel_map.get(req.channel, -1))
+    features["is_cross_border"] = 0.0 if req.merchant_country == "IN" else 1.0
+
+    # MCC risk tier (static lookup; 5411=grocery low-risk, 6011=ATM medium)
+    HIGH_RISK_MCC = {"6011", "7011", "9399", "5933", "7273"}
+    MED_RISK_MCC = {"5541", "5999", "4814", "7996"}
+    mcc = req.mcc_code or ""
+    if mcc in HIGH_RISK_MCC:
+        features["mcc_risk_tier"] = 2.0
+    elif mcc in MED_RISK_MCC:
+        features["mcc_risk_tier"] = 1.0
+    else:
+        features["mcc_risk_tier"] = 0.0
+
+    # Auth signals
+    cvv_map = {"match": 0, "no_match": 2, "not_provided": 1}
+    features["cvv_result_encoded"] = float(cvv_map.get(req.cvv_result or "", 1))
+    features["cvv_mismatch_flag"] = 1.0 if req.cvv_result == "no_match" else 0.0
+    tds_map = {"authenticated": 0, "not_authenticated": 2, "not_attempted": 1}
+    features["three_ds_encoded"] = float(tds_map.get(req.three_ds_result or "", 1))
+    features["three_ds_absent"] = 1.0 if req.three_ds_result in ("not_attempted", None) else 0.0
+
+    # Card type
+    card_type_map = {"debit": 0, "credit": 1, "prepaid": 2, "corporate": 3, "rupay": 4}
+    features["card_type_encoded"] = float(card_type_map.get(req.card_type or "", -1))
+    features["is_prepaid"] = 1.0 if req.is_prepaid else 0.0
+
+    features.update(_compute_amount_patterns(float(req.amount_inr)))
+
+    return features
+
+
+# ── Network / graph features (Tier 2 batch-computed) ─────────────────────────
+
+def compute_network_features(
+    merchant_profile: Optional[dict[str, Any]],
+    bin_profile: Optional[dict[str, Any]],
+) -> dict[str, float]:
+    features: dict[str, float] = {}
+
+    if merchant_profile:
+        features["merchant_fraud_rate_30d"] = float(merchant_profile.get("fraud_rate_30d") or 0.0)
+        features["merchant_txn_count_30d"] = float(merchant_profile.get("txn_count_30d") or 0.0)
+        features["merchant_is_new"] = float(merchant_profile.get("is_new") or 0.0)
+        features["merchant_chargeback_count_30d"] = float(
+            merchant_profile.get("chargeback_count_30d") or 0.0
+        )
+    else:
+        features.update({
+            "merchant_fraud_rate_30d": 0.0,
+            "merchant_txn_count_30d": 0.0,
+            "merchant_is_new": 1.0,
+            "merchant_chargeback_count_30d": 0.0,
+        })
+
+    if bin_profile:
+        features["bin_fraud_rate_30d"] = float(bin_profile.get("fraud_rate_30d") or 0.0)
+        features["bin_is_under_attack"] = float(bin_profile.get("is_under_attack") or 0.0)
+    else:
+        features.update({
+            "bin_fraud_rate_30d": 0.0,
+            "bin_is_under_attack": 0.0,
+        })
+
+    return features
+
+
+# ── Online inference entry point ──────────────────────────────────────────────
+
+async def build_features_online(
+    req: TransactionScoreRequest,
+    tier2_profiles: dict[str, dict],
+    velocity_features: dict[str, float],
+    cross_rail_risk: Optional[dict] = None,
+    ip_risk_features: Optional[dict[str, Any]] = None,
+    now_epoch: Optional[float] = None,
+) -> dict[str, float]:
+    """
+    Assemble all 466 features for online inference.
+
+    tier2_profiles: output of FeatureStore.fetch() — keyed by entity type
+    velocity_features: output of velocity.query_* functions
+    """
+    now = now_epoch or time.time()
+    ts = req.timestamp_utc
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+
+    all_features: dict[str, float] = {}
+
+    # Layer 1: base
+    all_features.update(compute_base_features(req))
+
+    # Layer 2: velocity (already fetched from Tier 1)
+    all_features.update(velocity_features)
+
+    # Layer 3: behavioral (from Tier 2 profiles)
+    user_profile = tier2_profiles.get("user", {})
+    all_features.update(
+        compute_behavioral_features(user_profile, float(req.amount_inr), ts)
+    )
+
+    # Layer 4: geolocation
+    user_last_lat = _parse_float(user_profile.get("last_cp_lat"))
+    user_last_lon = _parse_float(user_profile.get("last_cp_lon"))
+    home_lat = _parse_float(user_profile.get("home_lat"))
+    home_lon = _parse_float(user_profile.get("home_lon"))
+    last_txn_ts_str = user_profile.get("last_txn_ts")
+    last_txn_epoch: Optional[float] = None
+    if last_txn_ts_str:
+        try:
+            last_txn_epoch = datetime.fromisoformat(str(last_txn_ts_str)).timestamp()
+        except (ValueError, TypeError):
+            pass
+
+    all_features.update(compute_geo_features(
+        txn_lat=req.txn_lat,
+        txn_lon=req.txn_lon,
+        home_lat=home_lat,
+        home_lon=home_lon,
+        last_txn_lat=user_last_lat,
+        last_txn_lon=user_last_lon,
+        last_txn_ts_epoch=last_txn_epoch,
+        current_ts_epoch=now,
+        merchant_country=req.merchant_country,
+        agent_district=req.agent_id,       # district encoded in profile
+        customer_district=user_profile.get("district"),
+    ))
+
+    # Layer 5: network/graph
+    all_features.update(compute_network_features(
+        merchant_profile=tier2_profiles.get("merchant"),
+        bin_profile=tier2_profiles.get("bin"),
+    ))
+
+    # Layer 6: rail-specific
+    if req.rail == "upi":
+        all_features.update(compute_upi_features(
+            channel=req.channel,
+            upi_app=req.upi_app,
+            vpa_receiver_hash=req.vpa_receiver_hash,
+            consent_timestamp_utc=req.consent_timestamp_utc,
+            txn_timestamp_utc=ts,
+            vpa_receiver_profile=tier2_profiles.get("vpa_receiver"),
+        ))
+    elif req.rail == "aeps":
+        agent_vel = {k: v for k, v in all_features.items() if k.startswith("agent_txn")}
+        all_features.update(compute_aeps_features(
+            biometric_quality_score=req.biometric_quality_score,
+            biometric_attempt_count=req.biometric_attempt_count,
+            session_duration_seconds=req.session_duration_seconds,
+            uidai_response_code=None,
+            agent_profile=tier2_profiles.get("agent"),
+            agent_velocity_features=agent_vel,
+        ))
+    elif req.rail == "dmt":
+        all_features.update(compute_dmt_features(
+            amount_inr=float(req.amount_inr),
+            beneficiary_is_new=req.beneficiary_is_new,
+            beneficiary_bank_ifsc=req.beneficiary_bank_ifsc,
+            beneficiary_state=req.beneficiary_state if hasattr(req, "beneficiary_state") else None,
+            sender_state=user_profile.get("state"),
+            bene_profile=tier2_profiles.get("beneficiary"),
+        ))
+
+    # Layer 7: entity (agent + device + beneficiary)
+    all_features.update(compute_agent_risk_features(
+        agent_id=req.agent_id,
+        agent_district=None,
+        customer_district=user_profile.get("district"),
+        agent_profile=tier2_profiles.get("agent"),
+        agent_velocity={k: v for k, v in all_features.items() if "agent_" in k},
+    ))
+    all_features.update(compute_device_features(
+        device_firmware_version=req.device_firmware_version if hasattr(req, "device_firmware_version") else None,
+        device_profile=tier2_profiles.get("device"),
+    ))
+    all_features.update(compute_beneficiary_behavioral_features(
+        tier2_profiles.get("beneficiary", {})
+    ))
+
+    # Layer 8: cross-entity pairs (from cross_entity.py — already fetched)
+    # (pair features fetched separately via fetch_pair_features and merged here)
+
+    # Layer 9: external enrichment
+    if ip_risk_features:
+        all_features.update({
+            f"ip_{k}": float(v) if isinstance(v, (int, float)) else 0.0
+            for k, v in ip_risk_features.items()
+            if isinstance(v, (bool, int, float))
+        })
+
+    # Cross-rail risk score
+    if cross_rail_risk:
+        risk_level_map = {"NORMAL": 0.0, "WATCH": 0.5, "HIGH": 1.0}
+        all_features["cross_rail_risk_level"] = risk_level_map.get(
+            str(cross_rail_risk.get("risk_level", "NORMAL")), 0.0
+        )
+
+    return all_features
+
+
+# ── Offline batch feature extraction (for training) ───────────────────────────
+
+def build_features_offline(row: dict[str, Any]) -> dict[str, float]:
+    """
+    Extract features from a Polars row dict for training.
+    Used in trainer.py when iterating over cleaned DataFrame.
+    No Redis calls — features come from pre-materialised Parquet snapshots.
+    """
+    features: dict[str, float] = {}
+
+    # Amount
+    features["amount_inr"] = float(row.get("amount_inr") or 0.0)
+    features["amount_log"] = math.log1p(features["amount_inr"])
+
+    # Time features
+    ts_str = row.get("timestamp_utc")
+    if ts_str:
+        try:
+            ts = datetime.fromisoformat(str(ts_str))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            features.update(_compute_time_features(ts))
+        except (ValueError, TypeError):
+            features.update({
+                "hour_of_day": 12.0, "day_of_week": 0.0,
+                "is_weekend": 0.0, "is_odd_hours": 0.0,
+                "is_month_end": 0.0, "is_salary_day": 0.0,
+            })
+
+    features.update(_compute_amount_patterns(features["amount_inr"]))
+
+    # Rail/channel
+    rail_map = {"upi": 0, "aeps": 1, "dmt": 2, "cards": 3, "loans": 4, "utility": 5}
+    features["rail_encoded"] = float(rail_map.get(str(row.get("rail") or ""), -1))
+    features["is_cross_border"] = 0.0 if row.get("merchant_country", "IN") == "IN" else 1.0
+
+    # AEPS-specific
+    features["biometric_quality_score"] = float(row.get("biometric_quality_score") or 0.0)
+    features["biometric_attempt_count"] = float(row.get("biometric_attempt_count") or 1.0)
+    features["session_duration_seconds"] = float(row.get("session_duration_seconds") or 0.0)
+    features["aeps_ghost_txn_flag"] = 1.0 if (
+        features["session_duration_seconds"] < 10.0
+        and features["biometric_quality_score"] == 100.0
+        and features["biometric_attempt_count"] == 1.0
+    ) else 0.0
+
+    # DMT-specific
+    features["dmt_structuring_flag"] = 1.0 if (
+        97_000 <= amt <= 99_999 and str(row.get("rail")) == "dmt"
+    ) else 0.0
+
+    # Beneficiary
+    features["beneficiary_is_new"] = float(bool(row.get("beneficiary_is_new")))
+
+    # CVV
+    cvv_map = {"match": 0, "no_match": 2, "not_provided": 1}
+    features["cvv_mismatch_flag"] = 1.0 if row.get("cvv_result") == "no_match" else 0.0
+    features["three_ds_absent"] = 1.0 if row.get("three_ds_result") in ("not_attempted", None) else 0.0
+
+    return features
+
+
+# ── Utility ───────────────────────────────────────────────────────────────────
+
+def _parse_float(v: Any) -> Optional[float]:
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return None

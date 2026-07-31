@@ -1,0 +1,102 @@
+# ─── Agents ───────────────────────────────────────────────────────────────────
+.remember/
+
+# ─── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+wheels/
+pip-wheel-metadata/
+MANIFEST
+
+# ─── Virtual environments ─────────────────────────────────────────────────────
+.venv/
+venv/
+ENV/
+env/
+.env
+.env.*
+!.env.example
+
+# ─── Data files (large; managed outside git) ──────────────────────────────────
+fraud_detection/data/raw/
+fraud_detection/data/processed/
+fraud_detection/data/synthetic/
+fraud_detection/data/external/
+
+# ─── Model artifacts (managed via MLflow Model Registry) ──────────────────────
+fraud_detection/artifacts/
+fraud_detection/mlruns/
+*.lgb
+*.pkl
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*_features.json
+
+# ─── Jupyter ──────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb~
+
+# ─── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+logs/
+*.out
+
+# ─── Docker volumes / infrastructure state ────────────────────────────────────
+postgres_data/
+mlruns_data/
+prometheus_data/
+grafana_data/
+infra/grafana/dashboards/*.json
+infra/grafana/datasources/*.yaml
+!infra/grafana/**/.gitkeep
+
+# ─── Load test results ────────────────────────────────────────────────────────
+fraud_detection/tests/load/results/
+k6-*.json
+
+# ─── Secrets / credentials ────────────────────────────────────────────────────
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+credentials/
+
+# ─── IDE / OS ─────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ─── Coverage / test output ───────────────────────────────────────────────────
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ─── Temp / scratch ───────────────────────────────────────────────────────────
+tmp/
+.tmp/
+scratch/
+
+# ─── Keep empty dirs ──────────────────────────────────────────────────────────
+!fraud_detection/data/raw/.gitkeep
+!fraud_detection/data/processed/.gitkeep
+!fraud_detection/data/synthetic/.gitkeep
+!fraud_detection/data/external/.gitkeep
+!fraud_detection/mlruns/.gitkeep
+!fraud_detection/infra/grafana/dashboards/.gitkeep
+!fraud_detection/infra/grafana/datasources/.gitkeep
