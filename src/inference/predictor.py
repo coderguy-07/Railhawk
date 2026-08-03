@@ -28,6 +28,8 @@ class ModelRegistry:
 
     def __init__(self) -> None:
         self.lgbm: Optional[GBMPredictor] = None
+        self.xgb: Optional[GBMPredictor] = None       # optional; falls back to lgbm score
+        self.catboost: Optional[GBMPredictor] = None  # optional; falls back to lgbm score
         self.lstm: Optional[SequencePredictor] = None
         self.autoencoder: Optional[AnomalyScorer] = None
         self.meta: Optional[MetaLearner] = None
@@ -87,26 +89,36 @@ async def score(
     # ── Layer 2: Parallel ML models ──────────────────────────────────────────
     feat_array = np.array([[features.get(f, 0.0) for f in registry.lgbm.feature_names]])
 
-    lgbm_task = loop.run_in_executor(
-        _CPU_POOL, _predict_lgbm, registry.lgbm, feat_array
-    )
-    lstm_task = loop.run_in_executor(
-        _CPU_POOL, _predict_lstm, registry.lstm, sequence
-    )
-    ae_task = loop.run_in_executor(
-        _CPU_POOL, _predict_ae, registry.autoencoder, features
-    )
+    lgbm_task = loop.run_in_executor(_CPU_POOL, _predict_lgbm, registry.lgbm, feat_array)
+    lstm_task = loop.run_in_executor(_CPU_POOL, _predict_lstm, registry.lstm, sequence)
+    ae_task = loop.run_in_executor(_CPU_POOL, _predict_ae, registry.autoencoder, features)
 
-    lgbm_score, lstm_score, ae_score = await asyncio.gather(
-        lgbm_task, lstm_task, ae_task
-    )
+    # XGBoost + CatBoost are optional — started in the same gather batch when present
+    optional_tasks: list = []
+    if registry.xgb is not None:
+        xgb_arr = np.array([[features.get(f, 0.0) for f in registry.xgb.feature_names]])
+        optional_tasks.append(loop.run_in_executor(_CPU_POOL, _predict_lgbm, registry.xgb, xgb_arr))
+    if registry.catboost is not None:
+        cb_arr = np.array([[features.get(f, 0.0) for f in registry.catboost.feature_names]])
+        optional_tasks.append(loop.run_in_executor(_CPU_POOL, _predict_lgbm, registry.catboost, cb_arr))
+
+    gathered = await asyncio.gather(lgbm_task, lstm_task, ae_task, *optional_tasks)
+    lgbm_score, lstm_score, ae_score = gathered[0], gathered[1], gathered[2]
+
+    xgb_score = lgbm_score      # fallback when xgb not loaded
+    catboost_score = lgbm_score
+    _opt_idx = 3
+    if registry.xgb is not None:
+        xgb_score = gathered[_opt_idx]; _opt_idx += 1
+    if registry.catboost is not None:
+        catboost_score = gathered[_opt_idx]
 
     # ── Layer 3: Meta-learner + calibration ──────────────────────────────────
     user_cold_start = float(features.get("user_is_cold_start", 0.0))
     prob, risk_int, decision = registry.meta.predict_single(
         lgbm=lgbm_score,
-        xgb=lgbm_score,       # XGBoost separate model — reuse LGBM if absent
-        catboost=lgbm_score,
+        xgb=xgb_score,
+        catboost=catboost_score,
         lstm=lstm_score,
         ae=ae_score,
         isoforest=ae_score,
@@ -140,6 +152,8 @@ async def score(
         "risk_score_int": risk_int,
         "model_scores": {
             "lightgbm": round(lgbm_score, 4),
+            "xgboost": round(xgb_score, 4) if registry.xgb is not None else None,
+            "catboost": round(catboost_score, 4) if registry.catboost is not None else None,
             "lstm": round(lstm_score, 4),
             "autoencoder": round(ae_score, 4),
         },

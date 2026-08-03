@@ -175,3 +175,15 @@ AEPS_AE_FEATURES = [
 def build_aeps_autoencoder() -> FraudAutoencoder:
     """Autoencoder for AEPS biometric QUALITY metadata (NOT raw biometric)."""
     return FraudAutoencoder(input_dim=len(AEPS_AE_FEATURES))
+
+
+def build_aeps_scorer() -> AutoencoderScorer:
+    """
+    Ready-to-use AEPS anomaly scorer wired to AEPS_AE_FEATURES.
+    Call .calibrate(X_legit_val) after loading trained weights.
+    Aadhaar Act §29 compliant: only quality metadata, no raw biometric.
+    """
+    return AutoencoderScorer(
+        model=build_aeps_autoencoder(),
+        feature_names=AEPS_AE_FEATURES,
+    )
