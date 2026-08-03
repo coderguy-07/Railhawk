@@ -33,11 +33,13 @@ from fraud_detection.src.inference.decision_engine import reload_thresholds
 from fraud_detection.src.features.store import FeatureStore
 from fraud_detection.src.inference.predictor import ModelRegistry
 from fraud_detection.src.models.autoencoder import AutoencoderScorer
+from fraud_detection.src.models.catboost_model import CatBoostFraudModel
 from fraud_detection.src.models.ensemble import MetaLearner
 from fraud_detection.src.models.isolation_forest import IsolationForestScorer
 from fraud_detection.src.models.lightgbm_model import LightGBMFraudModel
 from fraud_detection.src.models.lstm_model import LSTMONNXPredictor
 from fraud_detection.src.models.rules_engine import RulesEngine
+from fraud_detection.src.models.xgboost_model import XGBoostFraudModel
 
 log = structlog.get_logger(__name__)
 
@@ -130,6 +132,8 @@ async def lifespan(app: FastAPI):
 
     def _load_models() -> None:
         lgbm_path = ARTIFACT_DIR / "lightgbm_unified.txt"
+        xgb_path = ARTIFACT_DIR / "xgboost_unified.json"
+        cb_path = ARTIFACT_DIR / "catboost_unified.cbm"
         lstm_path = ARTIFACT_DIR / "lstm.onnx"
         ae_path = ARTIFACT_DIR / "autoencoder.pt"
         iso_path = ARTIFACT_DIR / "isolation_forest.onnx"
@@ -138,6 +142,12 @@ async def lifespan(app: FastAPI):
         if lgbm_path.exists():
             registry.lgbm = LightGBMFraudModel.load(lgbm_path)
             log.info("lgbm_loaded")
+        if xgb_path.exists():
+            registry.xgb = XGBoostFraudModel.load(xgb_path)
+            log.info("xgb_loaded")
+        if cb_path.exists():
+            registry.catboost = CatBoostFraudModel.load(cb_path)
+            log.info("catboost_loaded")
         if lstm_path.exists():
             registry.lstm = LSTMONNXPredictor.load(lstm_path)
             log.info("lstm_loaded")
