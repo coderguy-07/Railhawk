@@ -1,0 +1,68 @@
+# Drift monitoring thresholds and retraining triggers
+# Used by src/monitoring/drift_detector.py and alerting.py
+
+drift:
+  psi_thresholds:
+    score: 0.10      # model output PSI — most sensitive, checked hourly
+    tier1: 0.15      # velocity + Tier-1 features — checked every 6h
+    tier2: 0.20      # precomputed profile features — checked daily
+    tier3: 0.25      # slow-moving features — checked weekly
+
+  check_schedule:
+    score_interval_minutes: 60
+    tier1_interval_hours: 6
+    tier2_interval_hours: 24
+    tier3_interval_days: 7
+
+  min_reference_samples: 100    # minimum samples needed to compute PSI
+  min_current_samples: 10
+  n_bins: 10                    # PSI histogram bins
+
+retraining_triggers:
+  # P0: emergency retrain within 4 hours
+  p0:
+    catch_rate_drop_24h_pp: 10       # catch rate drops >10pp in 24h
+    action: emergency_retrain
+
+  # P1: retrain within 24 hours
+  p1:
+    score_psi_threshold: 0.25
+    catch_rate_drop_weekly_pp: 5
+    action: scheduled_retrain_24h
+
+  # P2: retrain at next window
+  p2:
+    tier1_features_psi_above_threshold_count: 2   # ≥2 Tier-1 features PSI > 0.20
+    action: scheduled_retrain_window
+
+  # P3: weekly scheduled
+  p3:
+    days_since_last_retrain: 7
+    action: weekly_retrain
+
+training_window:
+  days: 90                      # rolling 90-day training window
+  label_lag_days: 14            # exclude last 14 days (labels still arriving)
+  fraud_rate_feature_maturity_days: 45  # offset for batch fraud-rate features
+
+rollback:
+  auto_rollback_triggers:
+    catch_rate_drop_post_deploy_pp: 10
+    latency_p95_ms_threshold: 150
+    error_rate_threshold: 0.001
+  action: rollback_to_previous
+  max_rollback_time_minutes: 5
+
+model_registry:
+  keep_minimum_versions: 3
+  shadow_duration_days: 7       # challenger runs 7 days in shadow before promotion
+  champion_traffic_pct: 90
+  challenger_traffic_pct: 10
+
+performance_sla:
+  auc_pr_min: 0.80
+  catch_rate_min: 0.75
+  false_positive_rate_max: 0.02
+  fraud_amount_caught_pct_min: 0.80
+  p95_latency_ms_max: 100
+  availability_pct_min: 99.9

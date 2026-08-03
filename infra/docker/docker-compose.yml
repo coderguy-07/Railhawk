@@ -10,11 +10,13 @@ services:
       - "8000:8000"
     environment:
       REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql://fraud:${POSTGRES_PASSWORD:-local_dev_only}@postgres/fraud_detection
       MLFLOW_TRACKING_URI: http://mlflow:5000
       ARTIFACT_DIR: /app/artifacts
       RULES_PATH: /app/fraud_detection/configs/fraud_rules.yaml
       API_KEYS: dev_key_1,dev_key_2
       MODEL_VERSION: ${MODEL_VERSION:-0.0.0-dev}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-1000}
       MAXMIND_ACCOUNT_ID: ${MAXMIND_ACCOUNT_ID:-}
       MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
     volumes:
@@ -92,6 +94,7 @@ services:
     image: prom/prometheus:v2.53.0
     volumes:
       - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
       - prometheus_data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'

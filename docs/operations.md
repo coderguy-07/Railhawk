@@ -51,12 +51,13 @@ Production: scale `shared_buffers` to 25% of instance RAM.
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `REDIS_URL` | Yes | — | `redis://host:6379/0` |
-| `POSTGRES_URL` | Yes | — | asyncpg DSN |
+| `DATABASE_URL` | Yes | — | asyncpg DSN (`postgresql://user:pass@host/db`) |
 | `MLFLOW_TRACKING_URI` | Yes | — | MLflow server URL |
 | `API_KEYS` | Yes | `dev_key_1` | Comma-separated valid tokens |
 | `MODEL_VERSION` | Yes | `0.0.0-dev` | Semantic version, logged on every decision |
 | `ARTIFACT_DIR` | Yes | `/app/artifacts` | Path to loaded model files |
 | `RULES_PATH` | Yes | `/app/fraud_detection/configs/fraud_rules.yaml` | YAML rules config |
+| `RATE_LIMIT_PER_MINUTE` | No | `1000` | Max requests per API key per minute (Redis Lua) |
 | `MAXMIND_ACCOUNT_ID` | No | — | MaxMind GeoIP2 credentials |
 | `MAXMIND_LICENSE_KEY` | No | — | MaxMind GeoIP2 credentials |
 | `POSTGRES_PASSWORD` | No | `local_dev_only` | Override in production |
@@ -82,11 +83,11 @@ Multi-stage build: builder (gcc/g++ for LightGBM compile) → production (non-ro
 ```bash
 # Liveness (is process alive?)
 curl http://localhost:8000/health/live
-# → {"status": "alive"}
+# → {"status": "ok"}
 
-# Readiness (models loaded + Redis + Postgres connected?)
+# Readiness (models loaded + Redis connected?)
 curl http://localhost:8000/health/ready
-# → {"status": "ready", "redis": "ok", "postgres": "ok", "models_loaded": true}
+# → {"status": "ready", "checks": {"models_loaded": true, "rules_loaded": true, "redis": true}}
 ```
 
 Kubernetes readiness probe uses `/health/ready`. Liveness uses `/health/live`. Startup probe allows 30s for model loading.

@@ -6,6 +6,7 @@ Middleware stack (order matters):
 
 Model loading: ThreadPoolExecutor at lifespan startup (non-blocking).
 Redis: ConnectionPool with 10ms socket timeout + fail-open pattern.
+Postgres: asyncpg pool for audit trail writes (injected into transaction module).
 """
 from __future__ import annotations
 
@@ -15,13 +16,15 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import asyncpg
 import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 from prometheus_client import make_asgi_app
 from redis.asyncio import ConnectionPool, Redis
 
-from fraud_detection.api.routes import health, metrics, transaction
+from fraud_detection.api.routes import health, transaction
 from fraud_detection.src.features.enrichment import MaxMindClient
 from fraud_detection.src.features.store import FeatureStore
 from fraud_detection.src.inference.predictor import ModelRegistry
@@ -36,17 +39,35 @@ log = structlog.get_logger(__name__)
 ARTIFACT_DIR = Path(os.getenv("ARTIFACT_DIR", "fraud_detection/mlruns/artifacts"))
 RULES_PATH = Path(os.getenv("RULES_PATH", "fraud_detection/configs/fraud_rules.yaml"))
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://fraud:local_dev_only@localhost/fraud_detection")
 API_KEYS = set(os.getenv("API_KEYS", "dev_key_1").split(","))
 MODEL_VERSION = os.getenv("MODEL_VERSION", "0.0.0-dev")
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "1000"))
+
+# Lua script: fixed-window counter rate limiter (atomic INCR + EXPIRE)
+_RATE_LIMIT_LUA = """
+local key = KEYS[1]
+local limit = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local current = redis.call('INCR', key)
+if current == 1 then
+    redis.call('EXPIRE', key, window)
+end
+if current > limit then
+    return 0
+end
+return 1
+"""
 
 
-# ── Application state (attached to app.state) ─────────────────────────────────
+# ── Application state ─────────────────────────────────────────────────────────
 
 class AppState:
     registry: ModelRegistry
     feature_store: FeatureStore
     maxmind: MaxMindClient
     redis: Redis
+    pg_pool: asyncpg.Pool
 
 
 # ── Lifespan ─────────────────────────────────────────────────────────────────
@@ -61,12 +82,29 @@ async def lifespan(app: FastAPI):
     pool = ConnectionPool.from_url(
         REDIS_URL,
         max_connections=50,
-        socket_timeout=0.010,          # 10ms hard timeout per command
+        socket_timeout=0.010,
         socket_connect_timeout=0.500,
         decode_responses=False,
     )
     redis = Redis(connection_pool=pool)
     state.redis = redis
+
+    # Postgres pool for audit trail
+    try:
+        pg_pool = await asyncpg.create_pool(
+            DATABASE_URL,
+            min_size=2,
+            max_size=10,
+            command_timeout=5.0,
+        )
+        state.pg_pool = pg_pool
+        # Inject into transaction module so _write_audit_record can access it
+        transaction._pg_pool = pg_pool
+        log.info("postgres_pool_created")
+    except Exception as exc:
+        log.warning("postgres_pool_failed", error=str(exc))
+        state.pg_pool = None
+        transaction._pg_pool = None
 
     # Feature store + MaxMind
     state.feature_store = FeatureStore(redis, timeout_seconds=0.018)
@@ -76,11 +114,11 @@ async def lifespan(app: FastAPI):
         license_key=os.getenv("MAXMIND_LICENSE_KEY"),
     )
 
-    # Rules engine (loaded from YAML)
+    # Rules engine
     registry.rules = RulesEngine(RULES_PATH)
 
-    # Load ML models in background thread pool (non-blocking)
-    loop = asyncio.get_event_loop()
+    # Load ML models in thread pool (non-blocking event loop)
+    loop = asyncio.get_running_loop()
 
     def _load_models() -> None:
         lgbm_path = ARTIFACT_DIR / "lightgbm_unified.txt"
@@ -110,6 +148,8 @@ async def lifespan(app: FastAPI):
     yield
 
     await redis.aclose()
+    if state.pg_pool:
+        await state.pg_pool.close()
     log.info("shutdown_complete")
 
 
@@ -123,7 +163,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Middleware (order: outermost first — applied innermost first in execution)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])
 
 
@@ -148,19 +187,44 @@ async def latency_logging_middleware(request: Request, call_next) -> Response:
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next) -> Response:
-    # Skip auth for health checks and metrics
     if request.url.path in ("/health/live", "/health/ready", "/metrics"):
         return await call_next(request)
 
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
-        from fastapi.responses import JSONResponse
         return JSONResponse(status_code=401, content={"detail": "Missing Bearer token"})
 
     token = auth[7:]
     if token not in API_KEYS:
-        from fastapi.responses import JSONResponse
         return JSONResponse(status_code=401, content={"detail": "Invalid API key"})
+
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next) -> Response:
+    if request.url.path in ("/health/live", "/health/ready", "/metrics"):
+        return await call_next(request)
+
+    try:
+        state = request.app.state.app_state
+        auth = request.headers.get("Authorization", "")
+        key_suffix = auth[7:] if auth.startswith("Bearer ") else request.client.host
+        redis_key = f"rate_limit:{key_suffix}"
+
+        allowed = await state.redis.eval(
+            _RATE_LIMIT_LUA, 1, redis_key,
+            str(RATE_LIMIT_PER_MINUTE), "60",
+        )
+        if allowed == 0:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded"},
+                headers={"Retry-After": "60"},
+            )
+    except Exception:
+        # Fail-open: Redis unavailable → allow request
+        pass
 
     return await call_next(request)
 
@@ -168,10 +232,9 @@ async def auth_middleware(request: Request, call_next) -> Response:
 @app.middleware("http")
 async def timeout_middleware(request: Request, call_next) -> Response:
     try:
-        async with asyncio.timeout(0.200):   # hard 200ms cutoff
+        async with asyncio.timeout(0.200):
             return await call_next(request)
     except asyncio.TimeoutError:
-        from fastapi.responses import JSONResponse
         return JSONResponse(status_code=504, content={"detail": "Scoring timeout"})
 
 
@@ -179,6 +242,5 @@ async def timeout_middleware(request: Request, call_next) -> Response:
 app.include_router(transaction.router, prefix="/v1")
 app.include_router(health.router)
 
-# Prometheus metrics endpoint
 metrics_app = make_asgi_app()
 app.mount("/metrics", metrics_app)

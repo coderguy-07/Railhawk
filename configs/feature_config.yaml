@@ -1,0 +1,82 @@
+# Feature tier assignments and Redis TTLs
+# Used by src/features/store.py and src/features/velocity.py
+
+tier1:
+  description: "Live Redis velocity — incremented per transaction"
+  windows:
+    - name: 30s
+      seconds: 30
+      ttl_grace: 10        # TTL = window + grace (seconds)
+    - name: 1m
+      seconds: 60
+      ttl_grace: 10
+    - name: 5m
+      seconds: 300
+      ttl_grace: 30
+    - name: 15m
+      seconds: 900
+      ttl_grace: 60
+    - name: 30m
+      seconds: 1800
+      ttl_grace: 60
+    - name: 1h
+      seconds: 3600
+      ttl_grace: 120
+    - name: 2h
+      seconds: 7200
+      ttl_grace: 120
+    - name: 4h
+      seconds: 14400
+      ttl_grace: 300
+    - name: 8h
+      seconds: 28800
+      ttl_grace: 300
+    - name: 12h
+      seconds: 43200
+      ttl_grace: 600
+    - name: 24h
+      seconds: 86400
+      ttl_grace: 600
+    - name: 48h
+      seconds: 172800
+      ttl_grace: 600
+    - name: 7d
+      seconds: 604800
+      ttl_grace: 3600
+    - name: 30d
+      seconds: 2592000
+      ttl_grace: 3600
+
+tier2:
+  description: "Batch-precomputed daily — loaded into Redis HASH, read on scoring"
+  ttl_seconds: 86400         # 24h; refresh daily by batch job
+  keys:
+    user_profile: "user:{customer_id}:profile"
+    agent_risk: "agent:{agent_id}:risk"
+    device_signals: "device:{device_id}:signals"
+    beneficiary_profile: "beneficiary:{bene_id}:profile"
+    merchant_signals: "merchant:{merchant_id}:signals"
+    bin_signals: "bin:{bin_code}:signals"
+
+tier3:
+  description: "Offline Parquet — training point-in-time only, never served online"
+  path: "fraud_detection/data/processed/features"
+  partition_by: "date"
+
+blocklists:
+  ttl_seconds: null          # no TTL — managed explicitly via admin API
+  keys:
+    card_hash: "blocklist:card_hash"
+    merchant_id: "blocklist:merchant_id"
+    ip: "blocklist:ip"
+    agent_id: "blocklist:agent_id"
+    aadhaar: "blocklist:aadhaar"
+    device: "blocklist:device"
+
+cross_rail:
+  key_pattern: "user:{aadhaar_hash}:unified_risk"
+  ttl_fraud_seconds: 86400   # 24h elevated risk on fraud flag
+  ttl_watch_seconds: 3600    # 1h elevated watch on REVIEW
+  ttl_normal_seconds: 900    # 15min normal decays to neutral
+
+cold_start_threshold: 10     # < 10 txn history → user_is_cold_start = 1

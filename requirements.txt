@@ -1,3 +1,8 @@
+# Abstract requirements (lower bounds only).
+# For deterministic production builds, generate requirements.lock:
+#   pip install pip-tools && pip-compile requirements.in -o requirements.lock --generate-hashes
+# Then install with: pip install -r requirements.lock
+#
 # ── Data ──────────────────────────────────────────────
 polars>=0.20.0
 pandas>=2.0.0

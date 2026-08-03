@@ -78,6 +78,9 @@ dev = [
     "faker>=22.0.0",
     "ruff>=0.2.0",
     "mypy>=1.8.0",
+    "fakeredis[aioredis]>=2.20.0",         # In-process Redis for integration tests
+    "testcontainers[postgresql]>=3.7.0",   # Real Postgres for audit trail tests
+    "pip-tools>=7.3.0",                    # pip-compile for deterministic lock files
 ]
 kafka = [
     "aiokafka>=0.10.0",

@@ -13,6 +13,8 @@ Audit trail inserted as FastAPI BackgroundTask with tenacity retry + dead-letter
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 from typing import Any
 
@@ -32,6 +34,9 @@ from fraud_detection.src.inference.predictor import score
 
 log = structlog.get_logger(__name__)
 router = APIRouter()
+
+# Injected by main.py lifespan — None in test environments where it's patched away
+_pg_pool = None
 
 
 @router.post("/transaction/score", response_model=TransactionScoreResponse)
@@ -53,8 +58,7 @@ async def score_transaction(
 
     # ── 1. Fetch features from store (~24ms target) ───────────────────────────
     try:
-        async with asyncio.timeout(0.030):  # 30ms hard budget for feature fetch
-            # Tier 2: entity profiles + velocity in parallel
+        async with asyncio.timeout(0.030):
             profiles_task = state.feature_store.fetch(
                 customer_id=req.customer_id_hash,
                 card_id=req.card_token,
@@ -71,7 +75,6 @@ async def score_transaction(
             (tier2_profiles, confidence), card_vel, agent_vel = await asyncio.gather(
                 profiles_task, velocity_task, agent_vel_task
             )
-
             velocity_features = {**card_vel, **agent_vel}
 
     except asyncio.TimeoutError:
@@ -112,7 +115,7 @@ async def score_transaction(
 
     result = await score(
         features=features,
-        sequence=None,          # LSTM sequence: built separately for sequence models
+        sequence=None,
         rail=req.rail,
         blocklist_hits=blocklist_hits,
         rules_soft_count=rules_soft_count,
@@ -124,6 +127,13 @@ async def score_transaction(
     result["confidence"] = confidence
 
     # ── 6. Async SHAP + audit trail (fire-and-forget) ─────────────────────────
+    req_data = {
+        "rail": req.rail,
+        "amount_inr": float(req.amount_inr),
+        "channel": req.channel,
+        "data_source": req.data_source,
+        "timestamp_utc": req.timestamp_utc.isoformat() if req.timestamp_utc else None,
+    }
     background_tasks.add_task(
         _store_audit_and_shap,
         txn_id=req.transaction_id,
@@ -131,6 +141,7 @@ async def score_transaction(
         features=features,
         customer_id_hash=req.customer_id_hash,
         model_version=registry.model_version,
+        req_data=req_data,
     )
 
     return JSONResponse(content=result)
@@ -146,15 +157,87 @@ async def _write_audit_record(
     result: dict[str, Any],
     model_version: str,
     customer_id_hash: str,
+    *,
+    rail: str = "unknown",
+    amount_inr: float = 0.0,
+    channel: str = "unknown",
+    data_source: str = "synthetic",
+    timestamp_utc: str | None = None,
 ) -> None:
-    # In production: asyncpg INSERT INTO model_decisions + S3 WORM write
+    record_hash = hashlib.sha256(
+        json.dumps({
+            "txn_id": txn_id,
+            "decision": result.get("decision"),
+            "risk_score": result.get("risk_score"),
+            "model_version": model_version,
+        }, sort_keys=True).encode()
+    ).hexdigest()
+
+    if _pg_pool is None:
+        # No pool: log only (test env or Postgres unavailable at startup)
+        log.info(
+            "audit_stored",
+            txn_id=txn_id,
+            decision=result.get("decision"),
+            risk_score=result.get("risk_score"),
+            model_version=model_version,
+            customer_id_hash=customer_id_hash,
+            record_hash=record_hash,
+        )
+        return
+
+    model_scores = result.get("model_scores") or {}
+    async with _pg_pool.acquire() as conn:
+        async with conn.transaction():
+            # Upsert parent transaction row (FK target)
+            await conn.execute(
+                """
+                INSERT INTO transactions
+                    (transaction_id, timestamp_utc, rail, channel,
+                     amount_inr, customer_id_hash, data_source)
+                VALUES ($1, COALESCE($2::timestamptz, NOW()), $3, $4, $5, $6, $7)
+                ON CONFLICT (transaction_id) DO NOTHING
+                """,
+                txn_id, timestamp_utc, rail, channel,
+                amount_inr, customer_id_hash, data_source,
+            )
+            # Insert model decision (FK child)
+            await conn.execute(
+                """
+                INSERT INTO model_decisions
+                    (transaction_id, decision, risk_score, risk_score_int,
+                     lgbm_score, lstm_score, ae_score,
+                     rules_triggered, top_reasons,
+                     model_version, latency_ms, confidence,
+                     customer_id_hash, rail, record_hash)
+                VALUES
+                    ($1, $2, $3, $4, $5, $6, $7,
+                     $8::jsonb, $9::jsonb,
+                     $10, $11, $12, $13, $14, $15)
+                """,
+                txn_id,
+                result.get("decision"),
+                result.get("risk_score"),
+                result.get("risk_score_int", 0),
+                model_scores.get("lightgbm"),
+                model_scores.get("lstm"),
+                model_scores.get("autoencoder"),
+                json.dumps(result.get("rules_triggered", [])),
+                json.dumps(result.get("top_reasons", [])),
+                model_version,
+                result.get("latency_ms"),
+                result.get("confidence"),
+                customer_id_hash,
+                rail,
+                record_hash,
+            )
+
     log.info(
         "audit_stored",
         txn_id=txn_id,
         decision=result.get("decision"),
-        risk_score=result.get("risk_score"),
         model_version=model_version,
-        customer_id_hash=customer_id_hash,
+        record_hash=record_hash,
     )
 
 
@@ -164,16 +247,24 @@ async def _store_audit_and_shap(
     features: dict[str, float],
     customer_id_hash: str,
     model_version: str,
+    req_data: dict[str, Any] | None = None,
 ) -> None:
     """
     Store full SHAP values + audit record asynchronously.
     Does not block the response. 3-year retention requirement (RBI).
     Retries 3x with exponential backoff; dead-letter log on final failure.
     """
+    rd = req_data or {}
     try:
-        await _write_audit_record(txn_id, result, model_version, customer_id_hash)
+        await _write_audit_record(
+            txn_id, result, model_version, customer_id_hash,
+            rail=rd.get("rail", "unknown"),
+            amount_inr=float(rd.get("amount_inr", 0.0)),
+            channel=rd.get("channel", "unknown"),
+            data_source=rd.get("data_source", "synthetic"),
+            timestamp_utc=rd.get("timestamp_utc"),
+        )
     except Exception as e:
-        # Dead-letter: structured log with full payload for async replay/alerting
         log.error(
             "audit_dead_letter",
             txn_id=txn_id,

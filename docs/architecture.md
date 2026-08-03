@@ -166,8 +166,9 @@ TrustedHostMiddleware          block unknown Host headers
   └─ RequestIDMiddleware       inject X-Request-ID (UUID4)
        └─ LatencyLoggingMiddleware  structured log on response
             └─ AuthMiddleware   Bearer token validation, 401 fast-fail
-                 └─ TimeoutMiddleware  hard 200ms asyncio cutoff
-                      └─ Route handlers
+                 └─ RateLimitMiddleware  1000 req/min per key via Redis Lua (fail-open)
+                      └─ TimeoutMiddleware  hard 200ms asyncio cutoff
+                           └─ Route handlers
 ```
 
 ---

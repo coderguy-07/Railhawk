@@ -58,6 +58,11 @@ grafana_data/
 infra/grafana/dashboards/*.json
 infra/grafana/datasources/*.yaml
 !infra/grafana/**/.gitkeep
+!infra/grafana/datasources/datasource.yaml   # provisioning config tracked in git
+!infra/grafana/dashboards/provisioning.yaml  # dashboard provisioning config tracked in git
+
+# ─── Dependency lock files (generated — regenerate with pip-compile) ──────────
+requirements.lock
 
 # ─── Load test results ────────────────────────────────────────────────────────
 fraud_detection/tests/load/results/

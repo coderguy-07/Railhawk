@@ -1,0 +1,384 @@
+# =============================================================================
+# fraud_detection/.gitlab-ci.yml
+#
+# GitLab CI/CD pipeline for the fraud detection ML service (iServeU).
+#
+# IMPORTANT: This pipeline assumes $CI_PROJECT_DIR is the outer ML_models/
+# workspace root, with fraud_detection/ as a subdirectory (git submodule).
+# All paths carry the fraud_detection/ prefix to match the existing Dockerfile.
+#
+# Stage order:
+#   lint+security (parallel) → test → build → scan
+#
+# Secrets required (GitLab Settings → CI/CD → Variables):
+#   CI_REGISTRY_USER       — GitLab registry login (predefined, auto-injected)
+#   CI_REGISTRY_PASSWORD   — GitLab registry token  (predefined, auto-injected)
+# =============================================================================
+
+default:
+  image: python:3.11-slim
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  DOCKER_TLS_CERTDIR: "/certs"
+  IMAGE_TAG: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+  IMAGE_TAG_LATEST: "$CI_REGISTRY_IMAGE:latest"
+
+cache:
+  key:
+    files:
+      - fraud_detection/requirements.txt
+  paths:
+    - .cache/pip
+
+stages:
+  - lint
+  - security
+  - test
+  - build
+  - scan
+
+# =============================================================================
+# LINT STAGE
+# Runs on every push. Both jobs run in parallel.
+# Tests will NOT start unless both lint and security stages pass.
+# =============================================================================
+
+lint:ruff:
+  stage: lint
+  before_script:
+    - pip install --quiet ruff
+  script:
+    - ruff check fraud_detection/src fraud_detection/api --no-fix
+    - ruff format fraud_detection/src fraud_detection/api --check
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+lint:mypy:
+  stage: lint
+  before_script:
+    - pip install --quiet mypy pydantic
+  script:
+    - mypy fraud_detection/src fraud_detection/api --config-file fraud_detection/pyproject.toml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# =============================================================================
+# SECURITY STAGE
+# Runs in parallel with lint. All four jobs run concurrently.
+# A failure in any one blocks the test stage.
+# =============================================================================
+
+security:pip-audit:
+  stage: security
+  before_script:
+    - pip install --quiet pip-audit
+  script:
+    - pip-audit -r fraud_detection/requirements.txt -f json -o pip-audit-report.json || true
+    - |
+      python3 - <<'EOF'
+      import json, sys
+
+      with open("pip-audit-report.json") as f:
+          data = json.load(f)
+
+      critical = []
+      high = []
+
+      for dep in data.get("dependencies", []):
+          for vuln in dep.get("vulns", []):
+              aliases = " ".join(vuln.get("aliases", []))
+              if "CRITICAL" in aliases.upper() or "9." in aliases or "10." in aliases:
+                  critical.append(f"{dep['name']} — {vuln['id']}: {vuln['description'][:120]}")
+              else:
+                  high.append(f"{dep['name']} — {vuln['id']}: {vuln['description'][:120]}")
+
+      if high:
+          print("WARNING — HIGH severity vulnerabilities (not blocking):")
+          for h in high:
+              print(f"  [HIGH] {h}")
+
+      if critical:
+          print("\nFAILURE — CRITICAL severity vulnerabilities found:")
+          for c in critical:
+              print(f"  [CRITICAL] {c}")
+          sys.exit(1)
+
+      print(f"pip-audit: {len(critical)} CRITICAL, {len(high)} HIGH — gate passed.")
+      EOF
+  artifacts:
+    name: pip-audit-report
+    paths:
+      - pip-audit-report.json
+    expire_in: 7 days
+    when: always
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+security:bandit:
+  stage: security
+  before_script:
+    - pip install --quiet bandit
+  script:
+    - bandit -r fraud_detection/src fraud_detection/api -f json -o bandit-report.json -ll || BANDIT_EXIT=$?
+    - |
+      if [ "${BANDIT_EXIT:-0}" -ne 0 ]; then
+        echo "FAILURE — bandit found HIGH or CRITICAL severity issues. See bandit-report.json."
+        cat bandit-report.json | python3 -c "
+      import json,sys
+      data=json.load(sys.stdin)
+      issues=data.get('results',[])
+      for i in issues:
+          if i['issue_severity'] in ('HIGH','CRITICAL'):
+              print(f\"  [{i['issue_severity']}] {i['filename']}:{i['line_number']} — {i['issue_text']}\")
+      "
+        exit 1
+      fi
+    - echo "bandit: no HIGH/CRITICAL OWASP issues found."
+  artifacts:
+    name: bandit-report
+    paths:
+      - bandit-report.json
+    expire_in: 7 days
+    when: always
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+security:pci-pan-guard:
+  stage: security
+  script:
+    # PCI-DSS hard gate: no raw PAN/CVV literals in source.
+    #
+    # Word-boundary matching (-w) is critical here. The naive pattern
+    # "pan|cvv" matches pan_last4 (safe), cvv_result (safe enum), and
+    # cvv_mismatch_flag (safe boolean) — all legitimate fields in schema.py.
+    # -w matches whole tokens only, catching raw-PAN assignments like:
+    #   pan = "4111111111111111"   or   card_number = request.raw_pan
+    # while ignoring pan_last4, cvv_result, etc.
+    - |
+      MATCHES=$(grep -rnwE '\bpan\b|\bcard_number\b|\bcvv\b|\braw_pan\b' \
+        fraud_detection/src/ fraud_detection/api/ 2>/dev/null || true)
+      if [ -n "$MATCHES" ]; then
+        echo "PCI-DSS VIOLATION — raw PAN/CVV/card_number token found in source:"
+        echo "$MATCHES"
+        echo ""
+        echo "Raw card data must never appear in source. Use pan_last4 (truncated)"
+        echo "or cvv_result (enum) as defined in fraud_detection/src/data/schema.py."
+        exit 1
+      fi
+      echo "PCI-DSS PAN guard: PASSED — no raw card data tokens found in source."
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+security:detect-secrets:
+  stage: security
+  before_script:
+    - pip install --quiet detect-secrets
+  script:
+    - |
+      if [ -f fraud_detection/.secrets.baseline ]; then
+        detect-secrets scan --baseline fraud_detection/.secrets.baseline fraud_detection/
+      else
+        RESULT=$(detect-secrets scan fraud_detection/ 2>&1)
+        COUNT=$(echo "$RESULT" | python3 -c "
+      import json,sys
+      data=json.load(sys.stdin)
+      results=data.get('results',{})
+      total=sum(len(v) for v in results.values())
+      print(total)
+      " 2>/dev/null || echo "0")
+        if [ "$COUNT" -gt "0" ]; then
+          echo "FAILURE — detect-secrets found $COUNT potential secret(s) in source."
+          echo "$RESULT"
+          echo ""
+          echo "To allowlist a false positive, run: detect-secrets scan > fraud_detection/.secrets.baseline"
+          echo "then commit the baseline file."
+          exit 1
+        fi
+      fi
+      echo "detect-secrets: no hardcoded secrets found."
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# =============================================================================
+# TEST STAGE
+# Only starts when ALL lint and ALL security jobs pass.
+# =============================================================================
+
+test:unit:
+  stage: test
+  before_script:
+    - pip install --quiet -r fraud_detection/requirements.txt
+    - pip install --quiet pytest pytest-asyncio pytest-cov httpx faker
+  script:
+    - |
+      pytest fraud_detection/tests/unit/ \
+        -x \
+        --tb=short \
+        --cov=fraud_detection/src \
+        --cov-report=xml:coverage.xml \
+        --cov-report=term-missing \
+        --cov-fail-under=70
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  artifacts:
+    name: coverage-report
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - coverage.xml
+    expire_in: 7 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+test:integration:
+  stage: test
+  before_script:
+    - pip install --quiet -r fraud_detection/requirements.txt
+    - pip install --quiet -e "fraud_detection[dev]"
+  script:
+    - |
+      pytest fraud_detection/tests/integration/ \
+        -v \
+        --tb=short \
+        --cov=fraud_detection/src \
+        --cov-report=xml:coverage-integration.xml \
+        --cov-append
+  artifacts:
+    name: coverage-integration-report
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage-integration.xml
+    paths:
+      - coverage-integration.xml
+    expire_in: 7 days
+    when: always
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# E2E and load tests: manual trigger only (require running stack)
+test:e2e:
+  stage: test
+  when: manual
+  variables:
+    API_BASE_URL: "http://localhost:8000"
+    API_KEY: "dev_key_1"
+  script:
+    - pip install --quiet httpx pytest pytest-asyncio
+    - |
+      API_BASE_URL=$API_BASE_URL API_KEY=$API_KEY \
+        pytest fraud_detection/tests/e2e/ -v --tb=short
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+test:load:
+  stage: test
+  when: manual
+  image: grafana/k6:latest
+  script:
+    - |
+      k6 run fraud_detection/tests/load/fraud_scoring.js \
+        -e BASE_URL=${API_BASE_URL:-http://localhost:8000} \
+        -e API_KEY=${API_KEY:-dev_key_1}
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# =============================================================================
+# BUILD STAGE
+# Runs only on main branch or semver tags.
+# Builds once; the same SHA-tagged image is promoted through staging → production.
+# =============================================================================
+
+build:image:
+  stage: build
+  image: docker:24
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+  script:
+    - |
+      docker build \
+        -f fraud_detection/infra/docker/Dockerfile \
+        -t "$IMAGE_TAG" \
+        .
+    - docker push "$IMAGE_TAG"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        docker tag "$IMAGE_TAG" "$IMAGE_TAG_LATEST"
+        docker push "$IMAGE_TAG_LATEST"
+      fi
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        SEMVER_IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG"
+        docker tag "$IMAGE_TAG" "$SEMVER_IMAGE"
+        docker push "$SEMVER_IMAGE"
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# =============================================================================
+# SCAN STAGE
+# Trivy image CVE scan on the exact SHA-tagged image from build stage.
+# CRITICAL CVEs → hard fail. HIGH CVEs → report only.
+# =============================================================================
+
+scan:trivy:
+  stage: scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - |
+      trivy image \
+        --severity CRITICAL \
+        --exit-code 1 \
+        --format table \
+        "$IMAGE_TAG"
+    - |
+      trivy image \
+        --severity CRITICAL,HIGH \
+        --exit-code 0 \
+        --format json \
+        --output trivy-report.json \
+        "$IMAGE_TAG"
+  artifacts:
+    name: trivy-report
+    paths:
+      - trivy-report.json
+    expire_in: 7 days
+    when: always
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+

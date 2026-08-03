@@ -164,26 +164,27 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
 Liveness probe. Returns 200 if the process is alive (even if models are still loading).
 
 ```json
-{"status": "alive"}
+{"status": "ok"}
 ```
 
 ---
 
 ### `GET /health/ready`
 
-Readiness probe. Returns 200 only when all models are loaded and Redis/PostgreSQL are reachable.
+Readiness probe. Returns 200 only when all models are loaded and Redis is reachable.
 
 ```json
 {
   "status": "ready",
-  "redis": "ok",
-  "postgres": "ok",
-  "models_loaded": true,
-  "model_version": "1.4.2"
+  "checks": {
+    "models_loaded": true,
+    "rules_loaded": true,
+    "redis": true
+  }
 }
 ```
 
-Returns 503 if any dependency is unavailable.
+Returns 503 with `"status": "not_ready"` if any check fails.
 
 ---
 
@@ -206,15 +207,15 @@ Key metrics exposed:
 
 ## Rate Limiting
 
-Token-bucket per API key via Redis Lua script. Default: 1000 req/min per key.
+Fixed-window counter per API key via Redis Lua script (atomic INCR + EXPIRE). Default: 1000 req/min per key (override with `RATE_LIMIT_PER_MINUTE` env var).
 
-Headers on rate-limited response:
+Rate-limited response:
 ```http
 HTTP/1.1 429 Too Many Requests
-Retry-After: 12
-X-RateLimit-Limit: 1000
-X-RateLimit-Remaining: 0
-X-RateLimit-Reset: 1722337200
+Retry-After: 60
+Content-Type: application/json
+
+{"detail": "Rate limit exceeded"}
 ```
 
 ---
