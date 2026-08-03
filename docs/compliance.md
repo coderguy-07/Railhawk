@@ -88,9 +88,9 @@ Customer-managed KMS key (CMK). Key rotation every 365 days. Artifact access log
 **Audit trail retention:** 8 years minimum (Prevention of Money Laundering Act). All scoring decisions stored in `model_decisions` table with WORM archive.
 
 **Velocity counters:** Written post-decision in `api/routes/transaction.py:_store_audit_and_shap()` via
-`velocity.increment_card()` / `increment_agent()`. Audit record is written first with a 50ms bounded
-timeout; velocity counters run after. On Redis failure the counter is silently dropped — velocity
-loss is non-critical (counters self-heal on the next successful request).
+`velocity.increment_card()` / `increment_agent()` / `increment_user()`. Audit record is written first
+with a 50ms bounded timeout; velocity counters run after. On Redis failure the counter is silently
+dropped — velocity loss is non-critical (counters self-heal on the next successful request).
 
 **Customer dispute resolution:** Customer has right to explanation. SHAP explanations stored for 3 years (sufficient for dispute window). Retrievable by support teams within 1 business day.
 

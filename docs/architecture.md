@@ -33,16 +33,16 @@ Transaction arrives at POST /v1/transaction/score
                 │ PASS / SOFT_BLOCK
                 │
                 ▼ (asyncio.gather, wall-clock = slowest branch ~6ms ONNX)
-        ┌───────┬────────────┬────────────┐
-        │       │            │            │
-        ▼       ▼            ▼            ▼
-   ┌─────────┐ ┌──────────┐ ┌──────────────┐
-   │LightGBM │ │   LSTM   │ │ Autoencoder  │
-   │per-rail │ │ ONNX RT  │ │ anomaly score│
-   │ ~5ms    │ │ ~6ms     │ │ ~4ms         │
-   └────┬────┘ └────┬─────┘ └─────┬────────┘
-        └───────────┼─────────────┘
-                    │ (3 float scores)
+        ┌───────┬───────┬───────┬────────────┬────────────┐
+        │       │       │       │            │            │
+        ▼       ▼       ▼       ▼            ▼            ▼
+   ┌────────┐┌──────┐┌───────┐┌──────────┐┌──────────┐┌──────────────┐
+   │LightGBM││XGBst ││CatBst ││   LSTM   ││Autoencdr ││IsolationFrst │
+   │per-rail││optnal││optnal ││ ONNX RT  ││legit-only││ ONNX (optnal)│
+   │  ~5ms  ││ ~5ms ││ ~5ms  ││  ~6ms    ││  ~4ms    ││    ~3ms      │
+   └───┬────┘└──┬───┘└───┬───┘└────┬─────┘└────┬─────┘└──────┬───────┘
+       └────────┴─────────┴─────────┴───────────┴─────────────┘
+                    │ (6 float scores; optional models fall back to lgbm/ae)
                     ▼ (< 2ms)
 ┌───────────────────────────────────────────────────────┐
 │               LAYER 3: META-LEARNER                   │

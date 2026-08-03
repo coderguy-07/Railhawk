@@ -20,14 +20,16 @@ Raw data (4 sources)
       │   Step 0: Feature selection (50-estimator quick LGB)      │
       │      └─→ prune zero-importance + high-correlation          │
       │                                                           │
-      │   Optuna HPO (100 trials, TPE+MedianPruner)               │
-      │      └─→ best trial → LightGBM (per-rail) train           │
-      │      └─→ LSTM train → ONNX export                         │
-      │      └─→ Autoencoder train (legit-only)                   │
+      │   Step 1: LightGBM — Optuna HPO (n_trials, TPE+Pruner)   │
+      │   Step 2: XGBoost — default params, JSON save             │
+      │   Step 3: CatBoost — default params, .cbm save            │
+      │   Step 4: LSTM — PyTorch train → ONNX export              │
+      │   Step 5: Autoencoder — legit-only train + calibrate       │
+      │   Step 6: IsolationForest — fit on 14-feature subset      │
       │                                                           │
-      │   Out-of-fold stacking (5-fold temporal CV)               │
-      │      └─→ Meta-learner train on OOF predictions            │
-      │      └─→ Isotonic calibration on calibration set          │
+      │   Step 7: Val-set meta-stacking                           │
+      │      └─→ L2 preds on val set → meta-learner train (50%)   │
+      │      └─→ Isotonic calibration on remaining 50% of val     │
       │                                                           │
       └── Val set → evaluation gates ────────────────────────────┘
                          │

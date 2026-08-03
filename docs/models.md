@@ -11,7 +11,7 @@ The system uses a 3-layer ensemble. Each layer has a defined role and failure mo
 | Layer | Models | Latency | Role |
 |-------|--------|---------|------|
 | L1 — Rules | YAML rules engine | < 1ms | Hard-coded domain rules; no ML; HARD_BLOCK exits early |
-| L2 — Feature models | LightGBM + LSTM + Autoencoder | ~6ms (parallel) | Per-rail fraud patterns; diverse signal types |
+| L2 — Feature models | LightGBM + XGBoost + CatBoost + LSTM + Autoencoder + IsolationForest | ~6ms (parallel, wall-clock = slowest branch) | Per-rail fraud patterns; diverse signal types |
 | L3 — Meta-learner | LR stacking + Isotonic calibration | < 2ms | Combine L2 signals; calibrate probability |
 
 ---
@@ -218,7 +218,7 @@ Code: [`src/models/autoencoder.py`](../src/models/autoencoder.py)
 LR(C=1.0, penalty="l2", class_weight="balanced", solver="lbfgs")
 ```
 
-**Out-of-fold stacking:** L2 models trained with 5-fold temporal CV. Meta-learner trains on held-out fold predictions only (prevents leakage from L2 → L3).
+**Val-set stacking:** All 6 L2 models trained on the train set. Meta-learner trained on L2 predictions over the validation set (first 50%), then calibrated on the remaining 50% of the validation set. Prevents L2→L3 leakage without requiring full K-fold re-training of all L2 models.
 
 ### Isotonic Calibration
 
