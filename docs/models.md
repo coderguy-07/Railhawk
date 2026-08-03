@@ -8,11 +8,39 @@
 
 The system uses a 3-layer ensemble. Each layer has a defined role and failure mode.
 
-| Layer | Models | Latency | Role |
-|-------|--------|---------|------|
-| L1 — Rules | YAML rules engine | < 1ms | Hard-coded domain rules; no ML; HARD_BLOCK exits early |
-| L2 — Feature models | LightGBM + XGBoost + CatBoost + LSTM + Autoencoder + IsolationForest | ~6ms (parallel, wall-clock = slowest branch) | Per-rail fraud patterns; diverse signal types |
-| L3 — Meta-learner | LR stacking + Isotonic calibration | < 2ms | Combine L2 signals; calibrate probability |
+| Layer | Models | Mandatory | Latency | Role |
+|-------|--------|-----------|---------|------|
+| L1 — Rules | YAML rules engine | ✓ | < 1ms | Hard-coded domain rules; HARD_BLOCK exits early |
+| L2 — Feature models | LightGBM · XGBoost · CatBoost · LSTM · Autoencoder · IsolationForest | LGB + LSTM + AE | ~6ms (wall-clock = slowest branch) | Per-rail fraud patterns; diverse signal types |
+| L3 — Meta-learner | LR stacking + Isotonic calibration | ✓ | < 2ms | Combine L2 signals; calibrate probability |
+
+**Mandatory vs Optional L2 models**
+
+`is_ready()` requires LGB + LSTM + AE + MetaLearner + Rules. XGBoost, CatBoost, IsolationForest are optional — absent models fall back to the nearest mandatory score (xgb/catboost → lgbm_score; isoforest → ae_score). These fallbacks are distribution mismatches vs the meta-learner's training distribution. Run all 7 training phases (`fraud-train`) for full accuracy.
+
+---
+
+## Ensemble Diversity — Why 6 Models
+
+Six models exist because no single model fails the same way.
+
+| Model | Failure mode it covers |
+|-------|----------------------|
+| LightGBM | Baseline tabular fraud; leaf-wise splits capture asymmetric distributions |
+| XGBoost | Cases where LGB under-regularises; level-wise growth finds different splits |
+| CatBoost | Categorical-heavy patterns (rail/channel/MCC) that GBMs encode crudely |
+| LSTM | Sequential patterns across transactions; GBMs see each in isolation |
+| Autoencoder | Zero-day fraud with no training labels — high reconstruction error = novel behaviour |
+| IsolationForest | Outlier detection via partition depth; complementary to AE's distance-based approach |
+
+**Why diversity matters at the meta-learner level.** When XGB + CB + IsoForest all score high while LGB is borderline, the LR meta-learner learns to treat inter-model disagreement itself as a fraud signal. With only 3 mandatory models, that disagreement signal disappears — the models are too similar in failure mode.
+
+**Fallback behaviour when optionals absent.** Missing optional models are replaced with the nearest mandatory model's score:
+- `xgb_score` absent → `lgbm_score` echoed in the meta-learner input
+- `catboost_score` absent → `lgbm_score` echoed
+- `isoforest_score` absent → `ae_score` echoed
+
+These echoed values are **distribution mismatches vs the meta-learner's training distribution** — the LR was trained on genuine XGB/CB/IF predictions, not duplicated LGB/AE values. Result: slightly less calibrated output (lower precision at high-threshold operation). For best accuracy, run all 7 training phases (`fraud-train`).
 
 ---
 
@@ -111,7 +139,90 @@ Code: [`src/models/lightgbm_model.py`](../src/models/lightgbm_model.py)
 
 ---
 
-## Layer 2b — LSTM (Sequence Model)
+## Layer 2b — XGBoost (Per-Rail, Optional)
+
+Same full feature vector as LightGBM. Complements LGB because **level-wise tree growth** finds different splits than LGB's leaf-wise strategy — especially on transactions near the decision boundary.
+
+### Architecture
+
+```
+Input: same feature vector as LGB (300–466 floats)
+Model: XGBoost binary:logistic classifier
+Output: P(fraud) ∈ [0, 1]
+Growth: level-wise (depth-first, unlike LGB's best-leaf-first)
+```
+
+### Default Hyperparameters
+
+```python
+{
+    "objective": "binary:logistic",
+    "eval_metric": "aucpr",
+    "max_depth": 6,
+    "learning_rate": 0.05,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "scale_pos_weight": 50,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+}
+```
+
+### Serialisation
+
+JSON via `model.save_model("xgboost_unified.json")`. No pickle. Immune to arbitrary code execution on load.
+
+### Startup Behaviour
+
+Optional. If `xgboost_unified.json` absent at startup, `registry.xgb = None` and `xgb_score` is set to `None` in `model_scores`. Meta-learner receives `lgbm_score` as fallback for the `xgb` input.
+
+Code: [`src/models/xgboost_model.py`](../src/models/xgboost_model.py)
+
+---
+
+## Layer 2c — CatBoost (Per-Rail, Optional)
+
+Complements LGB/XGB for **categorical-heavy fraud patterns**. Features like `rail`, `channel`, `mcc_code`, and `merchant_category` are treated as native categoricals — no integer encoding needed, so CatBoost avoids the label-ordering artefact that LGB/XGB introduce on these columns.
+
+### Architecture
+
+```
+Input: same feature vector as LGB; categorical columns declared explicitly
+Model: CatBoost binary classifier (symmetric trees, oblivious splits)
+Output: P(fraud) ∈ [0, 1]
+```
+
+### Categorical Columns
+
+`rail`, `channel`, `mcc_code`, `merchant_category`, `device_type`
+
+### Default Hyperparameters
+
+```python
+{
+    "iterations": 500,
+    "learning_rate": 0.05,
+    "depth": 6,
+    "loss_function": "Logloss",
+    "eval_metric": "AUC",
+    "scale_pos_weight": 50,
+    "l2_leaf_reg": 3.0,
+}
+```
+
+### Serialisation
+
+Native `.cbm` format (`catboost_unified.cbm`) via `model.save_model()`. No pickle.
+
+### Startup Behaviour
+
+Optional. If `catboost_unified.cbm` absent, `registry.catboost = None` and meta-learner receives `lgbm_score` as the `catboost` fallback input.
+
+Code: [`src/models/catboost_model.py`](../src/models/catboost_model.py)
+
+---
+
+## Layer 2d — LSTM (Sequence Model)
 
 Catches what GBM misses: **sequential fraud patterns**. Account takeover pattern: legit card suddenly does wire transfer + crypto + international in sequence. GBM sees each transaction in isolation; LSTM sees the sequence.
 
@@ -162,7 +273,7 @@ Code: [`src/models/lstm_model.py`](../src/models/lstm_model.py)
 
 ---
 
-## Layer 2c — Autoencoder (Anomaly Detection)
+## Layer 2e — Autoencoder (Anomaly Detection)
 
 Trained **on legitimate transactions only**. High reconstruction error = anomaly = potential fraud.
 
@@ -194,6 +305,68 @@ Separate autoencoder trained on AEPS biometric quality metadata (9 features: qua
 Model loading uses `torch.load(..., weights_only=True)`. Prevents arbitrary code execution from malicious pickle payloads.
 
 Code: [`src/models/autoencoder.py`](../src/models/autoencoder.py)
+
+---
+
+## Layer 2f — IsolationForest (Anomaly Detection, Optional)
+
+Detects outliers via **random partition trees**: points isolated in fewer cuts are more anomalous. Unsupervised — no fraud labels needed. Covers outlier patterns that neither the AE (reconstruction-distance-based) nor the GBMs (boundary-based) capture well.
+
+### Algorithm
+
+```
+1. Build n_estimators isolation trees from random feature subsets
+2. For each sample: measure average path length across trees
+3. Points with shorter path length = isolated faster = anomaly
+4. Score normalised to [0, 1] (sklearn raw score is negative; inverted so high = fraud risk)
+```
+
+### 14 Input Features (`ISOFOREST_FEATURES`)
+
+```python
+ISOFOREST_FEATURES = [
+    "amount_inr",           # raw amount
+    "amount_log",           # log-scaled amount
+    "hour_of_day",          # 0–23
+    "day_of_week",          # 0–6
+    "is_weekend",           # binary
+    "is_odd_hours",         # binary (22:00–06:00)
+    "is_month_end",         # binary
+    "is_salary_day",        # binary (1st/7th of month)
+    "rail_encoded",         # int-encoded rail type
+    "amount_round_1k",      # binary: amount divisible by 1000
+    "amount_round_10k",     # binary: amount divisible by 10000
+    "merchant_fraud_rate_30d",  # 30-day fraud rate for merchant
+    "merchant_is_new",      # binary: merchant < 30 days old
+    "cross_rail_risk_level",    # 0=none, 1=elevated, 2=high
+]
+```
+
+Intentionally excludes sequence data (LSTM's domain) and biometric features (AE's AEPS domain) — keeps the model focused on transaction-level outlier detection.
+
+### ONNX Export and Serving
+
+Trained with scikit-learn `IsolationForest`, exported via `skl2onnx` at training time, served via `onnxruntime` at inference. Avoids pickle entirely.
+
+```
+Artifacts:
+  isolation_forest.onnx          — ONNX model
+  isolation_forest_meta.json     — feature indices + normalization params
+```
+
+### score_single() Behaviour
+
+```python
+score = scorer.score_single(features)   # → float [0.0, 1.0]
+```
+
+Missing feature keys default to `0.0` (safe, not a hard error). If the model is not loaded (unfitted scorer), returns **`0.5`** — a conservative fail-open that lets the meta-learner apply its learned weights without a spurious outlier signal.
+
+### Startup Behaviour
+
+Optional. If `isolation_forest.onnx` absent at startup, `registry.isoforest = None` and the meta-learner receives `ae_score` as the `isoforest` fallback input.
+
+Code: [`src/models/isolation_forest.py`](../src/models/isolation_forest.py)
 
 ---
 
