@@ -34,6 +34,7 @@ from fraud_detection.src.features.store import FeatureStore
 from fraud_detection.src.inference.predictor import ModelRegistry
 from fraud_detection.src.models.autoencoder import AutoencoderScorer
 from fraud_detection.src.models.ensemble import MetaLearner
+from fraud_detection.src.models.isolation_forest import IsolationForestScorer
 from fraud_detection.src.models.lightgbm_model import LightGBMFraudModel
 from fraud_detection.src.models.lstm_model import LSTMONNXPredictor
 from fraud_detection.src.models.rules_engine import RulesEngine
@@ -131,6 +132,7 @@ async def lifespan(app: FastAPI):
         lgbm_path = ARTIFACT_DIR / "lightgbm_unified.txt"
         lstm_path = ARTIFACT_DIR / "lstm.onnx"
         ae_path = ARTIFACT_DIR / "autoencoder.pt"
+        iso_path = ARTIFACT_DIR / "isolation_forest.onnx"
         meta_path = ARTIFACT_DIR / "meta_learner.json"
 
         if lgbm_path.exists():
@@ -142,6 +144,9 @@ async def lifespan(app: FastAPI):
         if ae_path.exists():
             registry.autoencoder = AutoencoderScorer.load(ae_path)
             log.info("autoencoder_loaded")
+        if iso_path.exists():
+            registry.isoforest = IsolationForestScorer.load(iso_path)
+            log.info("isoforest_loaded")
         if meta_path.exists():
             registry.meta = MetaLearner.load(meta_path)
             log.info("meta_learner_loaded")

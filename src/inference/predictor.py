@@ -17,6 +17,7 @@ import structlog
 from fraud_detection.src.inference.decision_engine import probability_to_decision
 from fraud_detection.src.inference.protocols import AnomalyScorer, GBMPredictor, SequencePredictor
 from fraud_detection.src.models.ensemble import MetaLearner
+from fraud_detection.src.models.isolation_forest import IsolationForestScorer
 from fraud_detection.src.models.rules_engine import HARD_BLOCK, PASS, SOFT_BLOCK, RulesEngine
 
 log = structlog.get_logger(__name__)
@@ -29,10 +30,11 @@ class ModelRegistry:
 
     def __init__(self) -> None:
         self.lgbm: Optional[GBMPredictor] = None
-        self.xgb: Optional[GBMPredictor] = None       # optional; falls back to lgbm score
-        self.catboost: Optional[GBMPredictor] = None  # optional; falls back to lgbm score
+        self.xgb: Optional[GBMPredictor] = None         # optional; falls back to lgbm score
+        self.catboost: Optional[GBMPredictor] = None    # optional; falls back to lgbm score
         self.lstm: Optional[SequencePredictor] = None
         self.autoencoder: Optional[AnomalyScorer] = None
+        self.isoforest: Optional[IsolationForestScorer] = None  # optional; falls back to ae_score
         self.meta: Optional[MetaLearner] = None
         self.rules: Optional[RulesEngine] = None
         self.model_version: str = "unknown"
@@ -94,7 +96,7 @@ async def score(
     lstm_task = loop.run_in_executor(_CPU_POOL, _predict_lstm, registry.lstm, sequence)
     ae_task = loop.run_in_executor(_CPU_POOL, _predict_ae, registry.autoencoder, features)
 
-    # XGBoost + CatBoost are optional — started in the same gather batch when present
+    # XGBoost, CatBoost, IsolationForest are optional — started in the same gather batch when present
     optional_tasks: list = []
     if registry.xgb is not None:
         xgb_arr = np.array([[features.get(f, 0.0) for f in registry.xgb.feature_names]])
@@ -102,17 +104,22 @@ async def score(
     if registry.catboost is not None:
         cb_arr = np.array([[features.get(f, 0.0) for f in registry.catboost.feature_names]])
         optional_tasks.append(loop.run_in_executor(_CPU_POOL, _predict_lgbm, registry.catboost, cb_arr))
+    if registry.isoforest is not None:
+        optional_tasks.append(loop.run_in_executor(_CPU_POOL, _predict_ae, registry.isoforest, features))
 
     gathered = await asyncio.gather(lgbm_task, lstm_task, ae_task, *optional_tasks)
     lgbm_score, lstm_score, ae_score = gathered[0], gathered[1], gathered[2]
 
     xgb_score = lgbm_score      # fallback when xgb not loaded
     catboost_score = lgbm_score
+    isoforest_score = ae_score  # fallback when isoforest not loaded
     _opt_idx = 3
     if registry.xgb is not None:
         xgb_score = gathered[_opt_idx]; _opt_idx += 1
     if registry.catboost is not None:
-        catboost_score = gathered[_opt_idx]
+        catboost_score = gathered[_opt_idx]; _opt_idx += 1
+    if registry.isoforest is not None:
+        isoforest_score = gathered[_opt_idx]; _opt_idx += 1
 
     # ── Layer 3: Meta-learner + calibration ──────────────────────────────────
     user_cold_start = float(features.get("user_is_cold_start", 0.0))
@@ -122,7 +129,7 @@ async def score(
         catboost=catboost_score,
         lstm=lstm_score,
         ae=ae_score,
-        isoforest=ae_score,  # TODO: replace with real IsolationForest model
+        isoforest=isoforest_score,
         rules_soft_count=rules_soft_count,
         user_is_cold_start=user_cold_start,
     )

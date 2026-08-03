@@ -24,6 +24,11 @@ REVOKE UPDATE ON model_decisions FROM fraud_app;
 -- ── Grant INSERT + SELECT back explicitly (in case they were also missing) ────
 GRANT INSERT, SELECT ON model_decisions TO fraud_app;
 
+-- ── Allow app role to flip shap_stored after async SHAP write ─────────────────
+-- shap_stored is written by the API app (fraud_app) in _write_shap_record().
+-- confirmed_fraud is written only by back-office (fraud_labeler) on label arrival.
+GRANT UPDATE (shap_stored) ON model_decisions TO fraud_app;
+
 -- ── Allow labeler role to update ONLY the mutable enrichment columns ──────────
 -- Note: column-level GRANT requires Postgres 9.0+; we are on 14+.
 GRANT UPDATE (shap_stored, confirmed_fraud) ON model_decisions TO fraud_labeler;

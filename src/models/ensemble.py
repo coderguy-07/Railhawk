@@ -36,7 +36,7 @@ class MetaLearner:
         "catboost_score",
         "lstm_score",
         "ae_score",
-        "isoforest_score",  # TODO: wire real IsolationForest model — slot always receives ae_score as proxy
+        "isoforest_score",
         "rules_soft_count",
         "user_is_cold_start",
     ]

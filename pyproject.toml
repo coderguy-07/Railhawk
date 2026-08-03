@@ -28,6 +28,7 @@ dependencies = [
     # ML — sequence + anomaly
     "torch>=2.1.0",
     "onnxruntime>=1.17.0",
+    "skl2onnx>=1.16.0",                      # IsolationForest ONNX export (training-time only)
 
     # ML — graph (GNN fraud ring detection)
     "torch-geometric>=2.4.0",

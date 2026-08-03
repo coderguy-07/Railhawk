@@ -139,7 +139,6 @@ async def score_transaction(
     audit_kwargs = dict(
         txn_id=req.transaction_id,
         result=result,
-        features=features,
         customer_id_hash=req.customer_id_hash,
         model_version=registry.model_version,
         req_data=req_data,
@@ -174,7 +173,7 @@ async def _write_audit_record(
     channel: str = "unknown",
     data_source: str = "synthetic",
     timestamp_utc: str | None = None,
-) -> None:
+) -> Any | None:
     model_scores = result.get("model_scores") or {}
     record_hash = hashlib.sha256(
         json.dumps({
@@ -204,7 +203,7 @@ async def _write_audit_record(
             customer_id_hash=customer_id_hash,
             record_hash=record_hash,
         )
-        return
+        return None
 
     async with pg_pool.acquire() as conn:
         async with conn.transaction():
@@ -220,8 +219,8 @@ async def _write_audit_record(
                 txn_id, timestamp_utc, rail, channel,
                 amount_inr, customer_id_hash, data_source,
             )
-            # Insert model decision (FK child)
-            await conn.execute(
+            # Insert model decision; RETURNING audit_id links to shap_explanations
+            row = await conn.fetchrow(
                 """
                 INSERT INTO model_decisions
                     (transaction_id, decision, risk_score, risk_score_int,
@@ -233,6 +232,7 @@ async def _write_audit_record(
                     ($1, $2, $3, $4, $5, $6, $7,
                      $8::jsonb, $9::jsonb,
                      $10, $11, $12, $13, $14, $15)
+                RETURNING audit_id
                 """,
                 txn_id,
                 result.get("decision"),
@@ -251,19 +251,53 @@ async def _write_audit_record(
                 record_hash,
             )
 
+    audit_id = row["audit_id"] if row else None
     log.info(
         "audit_stored",
         txn_id=txn_id,
+        audit_id=str(audit_id) if audit_id else None,
         decision=result.get("decision"),
         model_version=model_version,
         record_hash=record_hash,
     )
+    return audit_id
+
+
+async def _write_shap_record(
+    pg_pool: Any,
+    txn_id: str,
+    audit_id: Any,
+    result: dict[str, Any],
+    model_version: str,
+) -> None:
+    """Write SHAP explanations to shap_explanations and flip shap_stored flag. Best-effort."""
+    if pg_pool is None or audit_id is None:
+        return
+    try:
+        async with pg_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO shap_explanations
+                    (transaction_id, audit_id, top_reasons, base_fraud_prob, model_version)
+                VALUES ($1, $2, $3::jsonb, $4, $5)
+                """,
+                txn_id,
+                audit_id,
+                json.dumps(result.get("top_reasons", [])),
+                result.get("risk_score"),
+                model_version,
+            )
+            await conn.execute(
+                "UPDATE model_decisions SET shap_stored = TRUE WHERE audit_id = $1",
+                audit_id,
+            )
+    except Exception as exc:
+        log.warning("shap_write_failed", txn_id=txn_id, error=str(exc))
 
 
 async def _store_audit_and_shap(
     txn_id: str,
     result: dict[str, Any],
-    features: dict[str, float],
     customer_id_hash: str,
     model_version: str,
     req_data: dict[str, Any] | None = None,
@@ -273,13 +307,14 @@ async def _store_audit_and_shap(
     agent_id: str | None = None,
 ) -> None:
     """
-    Store audit record + wire velocity counters.
+    Store audit record + SHAP explanations + wire velocity counters.
     Bounded-await (50ms) in caller; falls back to BackgroundTask on timeout.
     Retries 3x with exponential backoff; dead-letter log on final failure.
     """
     rd = req_data or {}
+    audit_id = None
     try:
-        await _write_audit_record(
+        audit_id = await _write_audit_record(
             txn_id, result, model_version, customer_id_hash, pg_pool,
             rail=rd.get("rail", "unknown"),
             amount_inr=float(rd.get("amount_inr", 0.0)),
@@ -297,6 +332,9 @@ async def _store_audit_and_shap(
             error=str(e),
             payload_keys=list(result.keys()),
         )
+
+    # SHAP write — best-effort, does not block response
+    await _write_shap_record(pg_pool, txn_id, audit_id, result, model_version)
 
     # Velocity counters — fire-and-forget; dropped on Redis failure (acceptable)
     if redis is not None:
