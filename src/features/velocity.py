@@ -13,6 +13,7 @@ Design:
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Optional
 
 import structlog
@@ -86,8 +87,8 @@ async def increment_card(
         txn_key = _card_txn_key(card_id)
         amt_key = _card_amount_key(card_id)
 
-        # Store event: score=epoch_ms, member="{epoch_ms}:{amount_cents}"
-        pipe.zadd(txn_key, {f"{now_ms}:1": now_ms})
+        # Store event: score=epoch_ms, member="{epoch_ms}:{uuid}" — uuid prevents same-ms collision
+        pipe.zadd(txn_key, {f"{now_ms}:{uuid.uuid4().hex[:8]}": now_ms})
         pipe.expire(txn_key, MAX_TTL)
         pipe.zadd(amt_key, {f"{now_ms}:{amount_cents}": now_ms})
         pipe.expire(amt_key, MAX_TTL)
@@ -115,7 +116,7 @@ async def increment_user(
     async with redis.pipeline(transaction=False) as pipe:
         txn_key = _user_txn_key(user_id)
         amt_key = _user_amount_key(user_id)
-        pipe.zadd(txn_key, {f"{now_ms}:1": now_ms})
+        pipe.zadd(txn_key, {f"{now_ms}:{uuid.uuid4().hex[:8]}": now_ms})
         pipe.expire(txn_key, MAX_TTL)
         pipe.zadd(amt_key, {f"{now_ms}:{amount_cents}": now_ms})
         pipe.expire(amt_key, MAX_TTL)
@@ -133,7 +134,7 @@ async def increment_agent(
 
     async with redis.pipeline(transaction=False) as pipe:
         txn_key = _agent_txn_key(agent_id)
-        pipe.zadd(txn_key, {f"{now_ms}:1": now_ms})
+        pipe.zadd(txn_key, {f"{now_ms}:{uuid.uuid4().hex[:8]}": now_ms})
         pipe.expire(txn_key, MAX_TTL)
         for window in ["1h", "4h", "24h"]:
             hll_key = _agent_customers_hll_key(agent_id, window)
@@ -191,17 +192,8 @@ async def query_card_velocity(
     # amount sum/max for 1h + 24h
     for w in ["1h", "24h"]:
         if w in target_windows:
-            raw_members = results[idx] or []
+            amounts = _parse_amount_members(results[idx] or [])
             idx += 1
-            amounts = []
-            for m in raw_members:
-                m_str = m.decode() if isinstance(m, bytes) else m
-                parts = m_str.split(":")
-                if len(parts) >= 2:
-                    try:
-                        amounts.append(int(parts[1]) / 100.0)
-                    except (ValueError, IndexError):
-                        pass
             features[f"card_amount_sum_{w}"] = sum(amounts) if amounts else 0.0
             features[f"card_amount_max_{w}"] = max(amounts) if amounts else 0.0
             features[f"card_amount_std_{w}"] = float(_std(amounts)) if len(amounts) > 1 else 0.0
@@ -246,10 +238,8 @@ async def query_user_velocity(
 
     for w in ["1h", "24h"]:
         if w in target_windows:
-            raw = results[idx] or []
+            amounts = _parse_amount_members(results[idx] or [])
             idx += 1
-            amounts = [int((m.decode() if isinstance(m, bytes) else m).split(":")[1]) / 100.0
-                       for m in raw if len((m.decode() if isinstance(m, bytes) else m).split(":")) >= 2]
             features[f"user_amount_sum_{w}"] = sum(amounts) if amounts else 0.0
             features[f"user_amount_max_{w}"] = max(amounts) if amounts else 0.0
 
@@ -288,6 +278,20 @@ async def query_agent_velocity(
 
 
 # ── Utility ───────────────────────────────────────────────────────────────────
+
+def _parse_amount_members(raw_members: list) -> list[float]:
+    """Decode ZADD member bytes → amount_inr float list. Member format: '{epoch_ms}:{amount_cents}'."""
+    amounts = []
+    for m in raw_members:
+        m_str = m.decode() if isinstance(m, bytes) else m
+        parts = m_str.split(":")
+        if len(parts) >= 2:
+            try:
+                amounts.append(int(parts[1]) / 100.0)
+            except (ValueError, IndexError):
+                pass
+    return amounts
+
 
 def _std(values: list[float]) -> float:
     if len(values) < 2:

@@ -16,6 +16,8 @@ import shap
 
 import mlflow
 
+from fraud_detection.src.models._gbm_utils import format_top_shap, predict_from_features
+
 
 class LightGBMFraudModel:
     """
@@ -81,8 +83,7 @@ class LightGBMFraudModel:
     def predict_single(self, features: dict[str, float]) -> float:
         """Predict fraud probability for a single transaction feature dict."""
         assert self.model is not None
-        X = np.array([[features.get(f, 0.0) for f in self.feature_names]])
-        return float(self.model.predict(X)[0])
+        return predict_from_features(self.model.predict, self.feature_names, features)
 
     def explain(
         self,
@@ -99,21 +100,7 @@ class LightGBMFraudModel:
         # For binary classification, shap_values is [neg_class, pos_class]
         # We want positive class (fraud)
         sv = shap_values[1][0] if isinstance(shap_values, list) else shap_values[0]
-
-        pairs = sorted(
-            zip(self.feature_names, sv),
-            key=lambda x: abs(x[1]),
-            reverse=True,
-        )[:top_n]
-
-        return [
-            {
-                "feature": name,
-                "shap_value": float(val),
-                "direction": "increases_risk" if val > 0 else "decreases_risk",
-            }
-            for name, val in pairs
-        ]
+        return format_top_shap(self.feature_names, sv, top_n)
 
     def get_feature_importance(self) -> dict[str, float]:
         """Return feature importance dict (gain-based)."""

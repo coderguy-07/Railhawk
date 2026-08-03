@@ -48,7 +48,13 @@ CVV result (`match` / `no_match` / `not_provided`) stored, never the CVV value i
 
 **3. Audit logs: WORM storage.**
 
-`model_decisions` table inserts are one-way (no UPDATE, no DELETE) with row-level `record_hash` (SHA-256 of all fields) for tamper detection. Long-term archive: S3 Object Lock (Compliance mode) in `ap-south-1`.
+`model_decisions` table is append-only by convention for all fraud decision fields. Two columns (`shap_stored`,
+`confirmed_fraud`) are intentionally mutable for post-decision enrichment. WORM is enforced at the S3
+Object Lock layer (Compliance mode, `ap-south-1`) for long-term archive — not via a DB constraint.
+
+`record_hash` (SHA-256) covers all immutable decision fields: `txn_id`, `customer_id_hash`, `rail`,
+`amount_inr`, `decision`, `risk_score`, `risk_score_int`, `lgbm_score`, `lstm_score`, `ae_score`,
+`model_version`, `rules_triggered`. Computed in `api/routes/transaction.py:_write_audit_record()`.
 
 **4. No root processes in production containers.**
 
@@ -80,6 +86,11 @@ Customer-managed KMS key (CMK). Key rotation every 365 days. Artifact access log
 **Fraud monitoring:** Real-time transaction monitoring required. This system fulfils the requirement. Decision latency < 100ms P95.
 
 **Audit trail retention:** 8 years minimum (Prevention of Money Laundering Act). All scoring decisions stored in `model_decisions` table with WORM archive.
+
+**Velocity counters:** Written post-decision in `api/routes/transaction.py:_store_audit_and_shap()` via
+`velocity.increment_card()` / `increment_agent()`. Audit record is written first with a 50ms bounded
+timeout; velocity counters run after. On Redis failure the counter is silently dropped — velocity
+loss is non-critical (counters self-heal on the next successful request).
 
 **Customer dispute resolution:** Customer has right to explanation. SHAP explanations stored for 3 years (sufficient for dispute window). Retrievable by support teams within 1 business day.
 

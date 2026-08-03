@@ -15,6 +15,8 @@ from typing import Any, Optional
 import mlflow
 import numpy as np
 
+from fraud_detection.src.models._gbm_utils import format_top_shap
+
 
 class CatBoostFraudModel:
     """
@@ -80,15 +82,7 @@ class CatBoostFraudModel:
         # ShapValues: (N, n_features + 1) — last col is bias term
         shap_matrix = self.model.get_feature_importance(pool, type="ShapValues")
         sv = shap_matrix[0, :-1]
-        pairs = sorted(zip(self.feature_names, sv), key=lambda x: abs(x[1]), reverse=True)[:top_n]
-        return [
-            {
-                "feature": name,
-                "shap_value": float(val),
-                "direction": "increases_risk" if val > 0 else "decreases_risk",
-            }
-            for name, val in pairs
-        ]
+        return format_top_shap(self.feature_names, sv, top_n)
 
     def save(self, path: Path) -> None:
         assert self.model is not None

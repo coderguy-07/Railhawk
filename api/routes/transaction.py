@@ -26,6 +26,8 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 from fraud_detection.src.data.schema import TransactionScoreRequest, TransactionScoreResponse
 from fraud_detection.src.features.engineering import build_features_online
 from fraud_detection.src.features.velocity import (
+    increment_agent,
+    increment_card,
     query_agent_velocity,
     query_card_velocity,
     query_user_velocity,
@@ -101,7 +103,7 @@ async def score_transaction(
     )
 
     # ── 4. Blocklist check (O(1) Redis SISMEMBER) ─────────────────────────────
-    blocklist_hits = await state.feature_store._tier1.is_blocklisted(
+    blocklist_hits = await state.feature_store.is_blocklisted(
         card_hash=req.card_token,
         merchant_id=req.merchant_id,
         ip_hash=req.ip_address_hash,
@@ -126,23 +128,31 @@ async def score_transaction(
     result["transaction_id"] = req.transaction_id
     result["confidence"] = confidence
 
-    # ── 6. Async SHAP + audit trail (fire-and-forget) ─────────────────────────
+    # ── 6. Audit trail — bounded await then background fallback ──────────────
     req_data = {
         "rail": req.rail,
         "amount_inr": float(req.amount_inr),
         "channel": req.channel,
         "data_source": req.data_source,
         "timestamp_utc": req.timestamp_utc.isoformat() if req.timestamp_utc else None,
+        "merchant_id": req.merchant_id,
     }
-    background_tasks.add_task(
-        _store_audit_and_shap,
+    audit_kwargs = dict(
         txn_id=req.transaction_id,
         result=result,
         features=features,
         customer_id_hash=req.customer_id_hash,
         model_version=registry.model_version,
         req_data=req_data,
+        redis=redis,
+        card_id=req.card_token,
+        agent_id=req.agent_id,
     )
+    try:
+        async with asyncio.timeout(0.050):
+            await _store_audit_and_shap(**audit_kwargs)
+    except asyncio.TimeoutError:
+        background_tasks.add_task(_store_audit_and_shap, **audit_kwargs)
 
     return JSONResponse(content=result)
 
@@ -164,12 +174,21 @@ async def _write_audit_record(
     data_source: str = "synthetic",
     timestamp_utc: str | None = None,
 ) -> None:
+    model_scores = result.get("model_scores") or {}
     record_hash = hashlib.sha256(
         json.dumps({
             "txn_id": txn_id,
+            "customer_id_hash": customer_id_hash,
+            "rail": rail,
+            "amount_inr": amount_inr,
             "decision": result.get("decision"),
             "risk_score": result.get("risk_score"),
+            "risk_score_int": result.get("risk_score_int", 0),
+            "lgbm_score": model_scores.get("lightgbm"),
+            "lstm_score": model_scores.get("lstm"),
+            "ae_score": model_scores.get("autoencoder"),
             "model_version": model_version,
+            "rules_triggered": result.get("rules_triggered", []),
         }, sort_keys=True).encode()
     ).hexdigest()
 
@@ -186,7 +205,6 @@ async def _write_audit_record(
         )
         return
 
-    model_scores = result.get("model_scores") or {}
     async with _pg_pool.acquire() as conn:
         async with conn.transaction():
             # Upsert parent transaction row (FK target)
@@ -248,10 +266,13 @@ async def _store_audit_and_shap(
     customer_id_hash: str,
     model_version: str,
     req_data: dict[str, Any] | None = None,
+    redis: Any | None = None,
+    card_id: str | None = None,
+    agent_id: str | None = None,
 ) -> None:
     """
-    Store full SHAP values + audit record asynchronously.
-    Does not block the response. 3-year retention requirement (RBI).
+    Store audit record + wire velocity counters.
+    Bounded-await (50ms) in caller; falls back to BackgroundTask on timeout.
     Retries 3x with exponential backoff; dead-letter log on final failure.
     """
     rd = req_data or {}
@@ -274,3 +295,15 @@ async def _store_audit_and_shap(
             error=str(e),
             payload_keys=list(result.keys()),
         )
+
+    # Velocity counters — fire-and-forget; dropped on Redis failure (acceptable)
+    if redis is not None:
+        amount_inr = float(rd.get("amount_inr", 0.0))
+        merchant_id = rd.get("merchant_id")
+        try:
+            if card_id:
+                await increment_card(redis, card_id, amount_inr, merchant_id)
+            if agent_id:
+                await increment_agent(redis, agent_id, customer_id_hash)
+        except Exception:
+            pass  # velocity loss is non-critical; audit record already written above

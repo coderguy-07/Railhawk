@@ -46,9 +46,13 @@ class AepsAutoencoderScorer(AutoencoderScorer):
     the §29 compliance guard before passing features to the model.
     """
 
+    def score_single(self, features: dict[str, float]) -> float:
+        """Override base to enforce §29 guard on ALL callers, including predictor.py generic path."""
+        _assert_aadhaar_compliance(features)
+        return super().score_single(features)
+
     def score_session(self, aeps_features: dict[str, float]) -> float:
-        """Score AEPS session after verifying no raw biometric fields present."""
-        _assert_aadhaar_compliance(aeps_features)
+        """Score AEPS session — delegates to score_single() which runs §29 guard."""
         return self.score_single(aeps_features)
 
     @classmethod

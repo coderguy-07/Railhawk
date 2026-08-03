@@ -16,6 +16,8 @@ from typing import Any, Optional
 import structlog
 from redis.asyncio import Redis, RedisError
 
+from fraud_detection.src.features.velocity import HLL_WINDOWS, WINDOWS
+
 log = structlog.get_logger(__name__)
 
 # ── Tier 2 key patterns ───────────────────────────────────────────────────────
@@ -45,22 +47,23 @@ CROSS_RAIL_KEY       = "user:{aadhaar_hash}:unified_risk"
 class FeatureDefaults:
     @staticmethod
     def zero_velocity() -> dict[str, float]:
-        """Safe defaults when Redis is unavailable. Returns 0 for all velocity features."""
-        return {
-            "card_txn_count_30s": 0.0, "card_txn_count_1m": 0.0, "card_txn_count_5m": 0.0,
-            "card_txn_count_15m": 0.0, "card_txn_count_30m": 0.0, "card_txn_count_1h": 0.0,
-            "card_txn_count_2h": 0.0, "card_txn_count_4h": 0.0, "card_txn_count_8h": 0.0,
-            "card_txn_count_12h": 0.0, "card_txn_count_24h": 0.0, "card_txn_count_48h": 0.0,
-            "card_txn_count_7d": 0.0, "card_txn_count_30d": 0.0,
-            "card_amount_sum_1h": 0.0, "card_amount_sum_24h": 0.0,
-            "card_amount_max_1h": 0.0, "card_amount_max_24h": 0.0,
-            "card_amount_std_1h": 0.0, "card_amount_std_24h": 0.0,
-            "card_unique_merchants_24h": 0.0,
-            "user_txn_count_1h": 0.0, "user_txn_count_24h": 0.0,
-            "user_amount_sum_1h": 0.0, "user_amount_sum_24h": 0.0,
-            "agent_txn_count_1h": 0.0, "agent_txn_count_24h": 0.0,
-            "agent_unique_customers_1h": 0.0,
-        }
+        """Safe defaults when Redis unavailable — derived from WINDOWS/HLL_WINDOWS so it can't drift."""
+        d: dict[str, float] = {}
+        for w in WINDOWS:
+            d[f"card_txn_count_{w}"] = 0.0
+        for w in ["1h", "24h"]:
+            d[f"card_amount_sum_{w}"] = d[f"card_amount_max_{w}"] = d[f"card_amount_std_{w}"] = 0.0
+        for w in HLL_WINDOWS:
+            d[f"card_unique_merchants_{w}"] = 0.0
+        for w in ["1h", "4h", "24h", "48h", "7d"]:
+            d[f"user_txn_count_{w}"] = 0.0
+        for w in ["1h", "24h"]:
+            d[f"user_amount_sum_{w}"] = d[f"user_amount_max_{w}"] = 0.0
+        for w in ["30m", "1h", "4h", "24h"]:
+            d[f"agent_txn_count_{w}"] = 0.0
+        for w in ["1h", "4h", "24h"]:
+            d[f"agent_unique_customers_{w}"] = 0.0
+        return d
 
     @staticmethod
     def empty_profile() -> dict[str, Any]:
@@ -69,6 +72,14 @@ class FeatureDefaults:
             "last_txn_ts": None, "last_cp_lat": None, "last_cp_lon": None,
             "account_age_days": 0, "txn_count_30d": 0,
         }
+
+
+def _decode_hash(raw: dict) -> dict:
+    """Decode bytes keys/values from Redis HGETALL response."""
+    return {
+        (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
+        for k, v in raw.items()
+    }
 
 
 # ── Tier 1: live pipeline (velocity read — see velocity.py for increment) ─────
@@ -169,26 +180,13 @@ class Tier2Store:
 
         profiles: dict[str, dict] = {}
         for entity, raw in zip(key_map.keys(), raw_results):
-            if raw:
-                profiles[entity] = {
-                    k.decode() if isinstance(k, bytes) else k:
-                    v.decode() if isinstance(v, bytes) else v
-                    for k, v in raw.items()
-                }
-            else:
-                profiles[entity] = FeatureDefaults.empty_profile()
+            profiles[entity] = _decode_hash(raw) if raw else FeatureDefaults.empty_profile()
 
         return profiles
 
     async def get_cross_rail_risk(self, aadhaar_hash: str) -> dict:
         raw = await self._r.hgetall(CROSS_RAIL_KEY.format(aadhaar_hash=aadhaar_hash))
-        if not raw:
-            return {"risk_level": "NORMAL", "triggered_rail": None}
-        return {
-            k.decode() if isinstance(k, bytes) else k:
-            v.decode() if isinstance(v, bytes) else v
-            for k, v in raw.items()
-        }
+        return _decode_hash(raw) if raw else {"risk_level": "NORMAL", "triggered_rail": None}
 
 
 # ── Combined feature store (used by inference predictor) ─────────────────────
@@ -239,4 +237,22 @@ class FeatureStore:
 
         except (RedisError, TimeoutError, asyncio.TimeoutError) as e:
             log.warning("feature_store_miss", error=str(e))
-            return FeatureDefaults.zero_velocity(), "LOW"
+            return {"cross_rail": {}}, "LOW"
+
+    async def is_blocklisted(
+        self,
+        card_hash: Optional[str] = None,
+        merchant_id: Optional[str] = None,
+        ip_hash: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        aadhaar_hash: Optional[str] = None,
+        device_hash: Optional[str] = None,
+    ) -> dict[str, bool]:
+        return await self._tier1.is_blocklisted(
+            card_hash=card_hash,
+            merchant_id=merchant_id,
+            ip_hash=ip_hash,
+            agent_id=agent_id,
+            aadhaar_hash=aadhaar_hash,
+            device_hash=device_hash,
+        )

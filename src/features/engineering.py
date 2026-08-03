@@ -14,6 +14,7 @@ import math
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from fraud_detection.src.data.schema import TransactionScoreRequest
 from fraud_detection.src.features.aeps import compute_aeps_features
@@ -42,8 +43,9 @@ def _compute_amount_patterns(amount: float) -> dict[str, float]:
 
 
 def _compute_time_features(ts: datetime) -> dict[str, float]:
-    hour_ist = (ts.hour + 5) % 24  # approximate IST (UTC+5:30)
-    day_of_week = ts.weekday()
+    ist = ts.astimezone(ZoneInfo("Asia/Kolkata"))
+    hour_ist = ist.hour
+    day_of_week = ist.weekday()
     return {
         "hour_of_day": float(hour_ist),
         "day_of_week": float(day_of_week),
@@ -326,7 +328,7 @@ def build_features_offline(row: dict[str, Any]) -> dict[str, float]:
 
     # DMT-specific
     features["dmt_structuring_flag"] = 1.0 if (
-        97_000 <= amt <= 99_999 and str(row.get("rail")) == "dmt"
+        97_000 <= features["amount_inr"] <= 99_999 and str(row.get("rail")) == "dmt"
     ) else 0.0
 
     # Beneficiary

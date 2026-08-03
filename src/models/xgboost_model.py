@@ -15,6 +15,8 @@ import mlflow
 import numpy as np
 import xgboost as xgb
 
+from fraud_detection.src.models._gbm_utils import format_top_shap
+
 
 class XGBoostFraudModel:
     """
@@ -70,7 +72,7 @@ class XGBoostFraudModel:
 
     def predict_single(self, features: dict[str, float]) -> float:
         X = np.array([[features.get(f, 0.0) for f in self.feature_names]])
-        return float(self.predict(X)[0])
+        return float(self.predict(X)[0])  # XGBoost predict() needs DMatrix — can't use shared helper
 
     def explain(self, features: dict[str, float], top_n: int = 5) -> list[dict[str, Any]]:
         """Top-N TreeSHAP contributions for one transaction."""
@@ -80,15 +82,7 @@ class XGBoostFraudModel:
         # pred_contribs: (N, n_features + 1) — last col is bias term
         shap_values = self.model.predict(dmatrix, pred_contribs=True)
         sv = shap_values[0, :-1]
-        pairs = sorted(zip(self.feature_names, sv), key=lambda x: abs(x[1]), reverse=True)[:top_n]
-        return [
-            {
-                "feature": name,
-                "shap_value": float(val),
-                "direction": "increases_risk" if val > 0 else "decreases_risk",
-            }
-            for name, val in pairs
-        ]
+        return format_top_shap(self.feature_names, sv, top_n)
 
     def save(self, path: Path) -> None:
         assert self.model is not None

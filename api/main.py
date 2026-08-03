@@ -81,6 +81,9 @@ class AppState:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if os.getenv("API_KEYS") is None and os.getenv("ENVIRONMENT", "dev") == "prod":
+        raise RuntimeError("API_KEYS env var must be set in production")
+
     state = AppState()
     registry = ModelRegistry()
     registry.model_version = MODEL_VERSION
@@ -188,7 +191,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])
+_ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "*").split(",")]
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_ALLOWED_HOSTS)
 
 
 @app.middleware("http")

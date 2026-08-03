@@ -16,6 +16,12 @@ from typing import Any
 
 import structlog
 
+from fraud_detection.src.models.dmt_mule_detector import (
+    _MULE_ACCOUNT_AGE_DAYS,
+    _MULE_N_SENDERS,
+    _MULE_WITHDRAWAL_SPEED_MINS,
+)
+
 log = structlog.get_logger(__name__)
 
 
@@ -55,11 +61,11 @@ def extract_beneficiary_features(
         sender_set = set(known_senders.split(","))
         is_new_for_sender = 0.0 if sender_id in sender_set else 1.0
 
-    # Mule account composite signal
+    # Mule account composite signal — thresholds from dmt_mule_detector (single source of truth)
     is_mule_pattern = float(
-        n_senders_24h > 10
-        and withdrawal_speed_mins < 20.0
-        and account_age_days < 90
+        n_senders_24h > _MULE_N_SENDERS
+        and withdrawal_speed_mins < _MULE_WITHDRAWAL_SPEED_MINS
+        and account_age_days < _MULE_ACCOUNT_AGE_DAYS
     )
 
     # Round-amount flag (structuring pattern: ₹98K-99K)
