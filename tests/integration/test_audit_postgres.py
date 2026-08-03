@@ -163,8 +163,7 @@ class TestAuditRetryAndDeadLetter:
                 await _store_audit_and_shap(
                     txn_id="txn_dl_001",
                     result=_SAMPLE_RESULT.copy(),
-                    features={},
-                    customer_id_hash="c" * 64,
+                                        customer_id_hash="c" * 64,
                     model_version="v0.1",
                 )
 
@@ -186,8 +185,7 @@ class TestAuditRetryAndDeadLetter:
             await _store_audit_and_shap(
                 txn_id="txn_silent_fail_001",
                 result=_SAMPLE_RESULT.copy(),
-                features={},
-                customer_id_hash="d" * 64,
+                                customer_id_hash="d" * 64,
                 model_version="v0.1",
             )
 
@@ -211,8 +209,7 @@ class TestAuditRetryAndDeadLetter:
             await _store_audit_and_shap(
                 txn_id="txn_retry_001",
                 result=_SAMPLE_RESULT.copy(),
-                features={},
-                customer_id_hash="e" * 64,
+                                customer_id_hash="e" * 64,
                 model_version="v0.1",
             )
 

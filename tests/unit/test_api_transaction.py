@@ -30,18 +30,22 @@ _SAMPLE_RESULT = {
     "latency_ms": 25.0,
     "model_version": "test-0.1",
     "confidence": "HIGH",
+    "rail": "upi",
+    "transaction_id": "txn_upi_001",
 }
 
 _BLOCK_RESULT = {
     "decision": "BLOCK",
     "risk_score": 1.0,
     "risk_score_int": 1000,
-    "model_scores": {},
+    "model_scores": {"lightgbm": 0.95, "lstm": 0.98, "autoencoder": 0.90},
     "rules_triggered": [{"rule_id": "BL_001", "reason_code": "BLOCKLIST"}],
     "top_reasons": [{"feature": "BLOCKLIST", "shap_value": 1.0, "direction": "increases_risk"}],
     "latency_ms": 1.0,
     "model_version": "test-0.1",
     "confidence": "HIGH",
+    "rail": "upi",
+    "transaction_id": "txn_upi_001",
 }
 
 
@@ -122,6 +126,7 @@ PATCH_TARGETS = (
     "fraud_detection.api.routes.transaction.build_features_online",
     "fraud_detection.api.routes.transaction.query_card_velocity",
     "fraud_detection.api.routes.transaction.query_agent_velocity",
+    "fraud_detection.api.routes.transaction.query_user_velocity",
     "fraud_detection.api.routes.transaction.score",
 )
 
@@ -301,6 +306,8 @@ class _PatchedClient:
             patch("fraud_detection.api.routes.transaction.query_card_velocity",
                   side_effect=_fake_velocity),
             patch("fraud_detection.api.routes.transaction.query_agent_velocity",
+                  side_effect=_fake_velocity),
+            patch("fraud_detection.api.routes.transaction.query_user_velocity",
                   side_effect=_fake_velocity),
             patch("fraud_detection.api.routes.transaction.score",
                   side_effect=_fake_score),
