@@ -28,6 +28,7 @@ from fraud_detection.src.features.engineering import build_features_online
 from fraud_detection.src.features.velocity import (
     increment_agent,
     increment_card,
+    increment_user,
     query_agent_velocity,
     query_card_velocity,
     query_user_velocity,
@@ -263,6 +264,11 @@ async def _write_audit_record(
     return audit_id
 
 
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=0.5, min=0.5, max=4),
+    reraise=True,
+)
 async def _write_shap_record(
     pg_pool: Any,
     txn_id: str,
@@ -270,29 +276,26 @@ async def _write_shap_record(
     result: dict[str, Any],
     model_version: str,
 ) -> None:
-    """Write SHAP explanations to shap_explanations and flip shap_stored flag. Best-effort."""
+    """Write SHAP explanations + flip shap_stored flag. Retried 3x; caller swallows final failure."""
     if pg_pool is None or audit_id is None:
         return
-    try:
-        async with pg_pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO shap_explanations
-                    (transaction_id, audit_id, top_reasons, base_fraud_prob, model_version)
-                VALUES ($1, $2, $3::jsonb, $4, $5)
-                """,
-                txn_id,
-                audit_id,
-                json.dumps(result.get("top_reasons", [])),
-                result.get("risk_score"),
-                model_version,
-            )
-            await conn.execute(
-                "UPDATE model_decisions SET shap_stored = TRUE WHERE audit_id = $1",
-                audit_id,
-            )
-    except Exception as exc:
-        log.warning("shap_write_failed", txn_id=txn_id, error=str(exc))
+    async with pg_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO shap_explanations
+                (transaction_id, audit_id, top_reasons, base_fraud_prob, model_version)
+            VALUES ($1, $2, $3::jsonb, $4, $5)
+            """,
+            txn_id,
+            audit_id,
+            json.dumps(result.get("top_reasons", [])),
+            result.get("risk_score"),
+            model_version,
+        )
+        await conn.execute(
+            "UPDATE model_decisions SET shap_stored = TRUE WHERE audit_id = $1",
+            audit_id,
+        )
 
 
 async def _store_audit_and_shap(
@@ -333,8 +336,11 @@ async def _store_audit_and_shap(
             payload_keys=list(result.keys()),
         )
 
-    # SHAP write — best-effort, does not block response
-    await _write_shap_record(pg_pool, txn_id, audit_id, result, model_version)
+    # SHAP write — 3x retry; final failure is logged and swallowed (non-critical path)
+    try:
+        await _write_shap_record(pg_pool, txn_id, audit_id, result, model_version)
+    except Exception as exc:
+        log.warning("shap_dead_letter", txn_id=txn_id, error=str(exc))
 
     # Velocity counters — fire-and-forget; dropped on Redis failure (acceptable)
     if redis is not None:
@@ -345,5 +351,6 @@ async def _store_audit_and_shap(
                 await increment_card(redis, card_id, amount_inr, merchant_id)
             if agent_id:
                 await increment_agent(redis, agent_id, customer_id_hash)
+            await increment_user(redis, customer_id_hash, amount_inr)
         except Exception:
             pass  # velocity loss is non-critical; audit record already written above

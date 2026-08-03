@@ -18,7 +18,7 @@ from fraud_detection.src.inference.decision_engine import probability_to_decisio
 from fraud_detection.src.inference.protocols import AnomalyScorer, GBMPredictor, SequencePredictor
 from fraud_detection.src.models.ensemble import MetaLearner
 from fraud_detection.src.models.isolation_forest import IsolationForestScorer
-from fraud_detection.src.models.rules_engine import HARD_BLOCK, PASS, SOFT_BLOCK, RulesEngine
+from fraud_detection.src.models.rules_engine import HARD_BLOCK, SOFT_BLOCK, RulesEngine
 
 log = structlog.get_logger(__name__)
 
