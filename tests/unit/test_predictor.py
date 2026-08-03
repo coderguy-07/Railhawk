@@ -95,7 +95,7 @@ def _make_registry() -> ModelRegistry:
 
     # MetaLearner mock — returns low probability → ALLOW
     r.meta = MagicMock()
-    r.meta.predict_single = MagicMock(return_value=(0.08, 80, "ALLOW"))
+    r.meta.predict_single = MagicMock(return_value=(0.08, 80))
 
     # RulesEngine mock — PASS by default
     r.rules = MagicMock()
@@ -171,7 +171,7 @@ async def test_soft_block_upgrades_allow_to_review():
     """SOFT_BLOCK from rules + ALLOW from meta → final decision is REVIEW."""
     registry = _make_registry()
     registry.rules.evaluate = MagicMock(return_value=(SOFT_BLOCK, [{"rule_id": "amt_001", "reason_code": "AMT_001"}]))
-    registry.meta.predict_single = MagicMock(return_value=(0.05, 50, "ALLOW"))
+    registry.meta.predict_single = MagicMock(return_value=(0.05, 50))
 
     result = await score(
         features={"amount_inr": 95000.0}, sequence=None, rail="upi",
@@ -185,7 +185,7 @@ async def test_soft_block_does_not_downgrade_block():
     """SOFT_BLOCK from rules + BLOCK from meta → still BLOCK."""
     registry = _make_registry()
     registry.rules.evaluate = MagicMock(return_value=(SOFT_BLOCK, []))
-    registry.meta.predict_single = MagicMock(return_value=(0.80, 800, "BLOCK"))
+    registry.meta.predict_single = MagicMock(return_value=(0.80, 800))
 
     result = await score(
         features={}, sequence=None, rail="upi",

@@ -1,5 +1,28 @@
-# Drift monitoring thresholds and retraining triggers
-# Used by src/monitoring/drift_detector.py and alerting.py
+# Drift monitoring thresholds, retraining triggers, and per-rail decision thresholds.
+# Used by src/monitoring/drift_detector.py, alerting.py, and src/inference/decision_engine.py.
+# Reload without restart: send SIGHUP to the inference process.
+
+decision_thresholds:
+  # Scores are prob × 1000 (0–1000 integer).
+  # allow: score < allow → ALLOW; block: score >= block → BLOCK; between = REVIEW
+  upi:
+    allow: 300
+    block: 700
+  aeps:
+    allow: 250    # tighter — BC agent cash-out irreversible
+    block: 650
+  dmt:
+    allow: 300    # mule cashout risk → tighter BLOCK
+    block: 650
+  cards:
+    allow: 300
+    block: 700
+  loans:
+    allow: 200    # highest value, hardest to recover
+    block: 600
+  default:
+    allow: 300
+    block: 700
 
 drift:
   psi_thresholds:

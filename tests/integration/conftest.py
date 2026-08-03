@@ -54,7 +54,7 @@ def _make_registry() -> ModelRegistry:
     r.autoencoder.score_single = MagicMock(return_value=0.05)
 
     r.meta = MagicMock()
-    r.meta.predict_single = MagicMock(return_value=(0.08, 80, "ALLOW"))
+    r.meta.predict_single = MagicMock(return_value=(0.08, 80))
 
     def _smart_evaluate(features: dict, rail: str, blocklist_hits: dict) -> tuple:
         for entity, blocked in blocklist_hits.items():

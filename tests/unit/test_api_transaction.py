@@ -58,7 +58,7 @@ def _full_registry() -> ModelRegistry:
     r.autoencoder = MagicMock()
     r.autoencoder.score_single = MagicMock(return_value=0.05)
     r.meta = MagicMock()
-    r.meta.predict_single = MagicMock(return_value=(0.08, 80, "ALLOW"))
+    r.meta.predict_single = MagicMock(return_value=(0.08, 80))
     r.rules = MagicMock()
     r.rules.evaluate = MagicMock(return_value=(PASS, []))
     r.rules.rule_count = 5

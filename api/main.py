@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -24,8 +25,11 @@ from fastapi.responses import JSONResponse
 from prometheus_client import make_asgi_app
 from redis.asyncio import ConnectionPool, Redis
 
+import yaml
+
 from fraud_detection.api.routes import health, transaction
 from fraud_detection.src.features.enrichment import MaxMindClient
+from fraud_detection.src.inference.decision_engine import reload_thresholds
 from fraud_detection.src.features.store import FeatureStore
 from fraud_detection.src.inference.predictor import ModelRegistry
 from fraud_detection.src.models.autoencoder import AutoencoderScorer
@@ -38,6 +42,9 @@ log = structlog.get_logger(__name__)
 
 ARTIFACT_DIR = Path(os.getenv("ARTIFACT_DIR", "fraud_detection/mlruns/artifacts"))
 RULES_PATH = Path(os.getenv("RULES_PATH", "fraud_detection/configs/fraud_rules.yaml"))
+MONITORING_CONFIG_PATH = Path(os.getenv(
+    "MONITORING_CONFIG_PATH", "fraud_detection/configs/monitoring_config.yaml"
+))
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://fraud:local_dev_only@localhost/fraud_detection")
 API_KEYS = set(os.getenv("API_KEYS", "dev_key_1").split(","))
@@ -143,6 +150,24 @@ async def lifespan(app: FastAPI):
     state.registry = registry
 
     app.state.app_state = state
+
+    # SIGHUP hotpatch: reload rules + decision thresholds without restart
+    def _on_sighup() -> None:
+        try:
+            registry.rules.reload()
+            if MONITORING_CONFIG_PATH.exists():
+                with MONITORING_CONFIG_PATH.open() as f:
+                    cfg = yaml.safe_load(f)
+                reload_thresholds(cfg)
+            log.info("sighup_reloaded")
+        except Exception as exc:
+            log.error("sighup_reload_failed", error=str(exc))
+
+    try:
+        loop.add_signal_handler(signal.SIGHUP, _on_sighup)
+    except (NotImplementedError, AttributeError):
+        pass  # Windows — SIGHUP not supported
+
     log.info("startup_complete", models_ready=registry.is_ready())
 
     yield

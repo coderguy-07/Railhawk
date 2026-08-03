@@ -8,49 +8,67 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from fraud_detection.src.models.ensemble import (
-    ALLOW_THRESHOLD,
-    REVIEW_THRESHOLD,
-    MetaLearner,
+from fraud_detection.src.inference.decision_engine import (
+    _THRESHOLDS,
     probability_to_decision,
 )
+from fraud_detection.src.models.ensemble import MetaLearner
 
 
 class TestProbabilityToDecision:
     def test_low_prob_allow(self):
         """prob → score < 300 → ALLOW."""
-        assert probability_to_decision(0.0) == "ALLOW"
-        assert probability_to_decision(0.1) == "ALLOW"
-        assert probability_to_decision(0.299) == "ALLOW"
+        assert probability_to_decision(0.0)[1] == "ALLOW"
+        assert probability_to_decision(0.1)[1] == "ALLOW"
+        assert probability_to_decision(0.299)[1] == "ALLOW"
 
     def test_boundary_299_allow(self):
         """score 299 → ALLOW."""
         # 0.2994 * 1000 = 299.4 → round → 299 → ALLOW
-        assert probability_to_decision(0.2994) == "ALLOW"
+        assert probability_to_decision(0.2994)[1] == "ALLOW"
 
     def test_boundary_300_review(self):
         """score 300 → REVIEW."""
         # 0.300 * 1000 = 300 → REVIEW
-        assert probability_to_decision(0.300) == "REVIEW"
+        assert probability_to_decision(0.300)[1] == "REVIEW"
 
     def test_mid_range_review(self):
         """Probabilities in 0.30-0.699 → REVIEW."""
         for p in (0.30, 0.45, 0.65, 0.699):
-            assert probability_to_decision(p) == "REVIEW", f"Expected REVIEW for p={p}"
+            assert probability_to_decision(p)[1] == "REVIEW", f"Expected REVIEW for p={p}"
 
     def test_boundary_700_block(self):
         """score 700 → BLOCK."""
-        assert probability_to_decision(0.700) == "BLOCK"
+        assert probability_to_decision(0.700)[1] == "BLOCK"
 
     def test_high_prob_block(self):
         """High fraud probability → BLOCK."""
-        assert probability_to_decision(0.9) == "BLOCK"
-        assert probability_to_decision(1.0) == "BLOCK"
+        assert probability_to_decision(0.9)[1] == "BLOCK"
+        assert probability_to_decision(1.0)[1] == "BLOCK"
 
-    def test_thresholds_match_constants(self):
-        """ALLOW/REVIEW_THRESHOLD constants used in the function."""
-        assert ALLOW_THRESHOLD == 300
-        assert REVIEW_THRESHOLD == 700
+    def test_returns_score_and_decision(self):
+        """probability_to_decision returns (int, str) tuple."""
+        score, decision = probability_to_decision(0.5)
+        assert score == 500
+        assert decision == "REVIEW"
+
+    def test_thresholds_default_rail(self):
+        """Default rail thresholds: allow=300, block=700."""
+        t = _THRESHOLDS["default"]
+        assert t["allow"] == 300
+        assert t["block"] == 700
+
+    def test_aeps_tighter_than_default(self):
+        """AEPS allow boundary tighter than default (cash-out irreversible)."""
+        assert _THRESHOLDS["aeps"]["allow"] < _THRESHOLDS["default"]["allow"]
+
+    def test_per_rail_decision_upi(self):
+        """Rail parameter changes decision boundary."""
+        # prob=0.26 → score=260 → ALLOW for UPI (allow=300) but REVIEW for loans (allow=200)
+        _, upi_dec = probability_to_decision(0.26, "upi")
+        _, loan_dec = probability_to_decision(0.26, "loans")
+        assert upi_dec == "ALLOW"
+        assert loan_dec == "REVIEW"
 
 
 class TestMetaLearnerFeatureNames:
@@ -98,14 +116,13 @@ class TestMetaLearnerTrainPredict:
         assert np.all(probs >= 0) and np.all(probs <= 1)
 
     def test_predict_single_returns_tuple(self):
-        """predict_single returns (prob, score_int, decision)."""
+        """predict_single returns (prob, score_int) — decision is caller's responsibility."""
         ml = MetaLearner()
         X, y = self._make_data()
         ml.train(X, y)
-        prob, score, decision = ml.predict_single(lgbm=0.05, lstm=0.03, ae=0.02)
+        prob, score = ml.predict_single(lgbm=0.05, lstm=0.03, ae=0.02)
         assert isinstance(prob, float)
         assert isinstance(score, int)
-        assert decision in ("ALLOW", "REVIEW", "BLOCK")
 
     def test_predict_single_score_in_range(self):
         """risk_score_int always between 0 and 1000."""
@@ -113,7 +130,7 @@ class TestMetaLearnerTrainPredict:
         X, y = self._make_data()
         ml.train(X, y)
         for _ in range(10):
-            _, score, _ = ml.predict_single(lgbm=0.5, lstm=0.5, ae=0.5)
+            _, score = ml.predict_single(lgbm=0.5, lstm=0.5, ae=0.5)
             assert 0 <= score <= 1000
 
     def test_predict_before_train_raises(self):
@@ -131,25 +148,27 @@ class TestMetaLearnerTrainPredict:
         assert ml._calibrator is not None
 
     def test_high_scores_tend_toward_block(self):
-        """All-high model scores → BLOCK decision."""
+        """All-high model scores → high probability → BLOCK decision."""
         ml = MetaLearner()
         X, y = self._make_data()
         ml.train(X, y)
-        _, _, decision = ml.predict_single(
+        prob, _ = ml.predict_single(
             lgbm=0.99, xgb=0.99, catboost=0.99, lstm=0.99,
             ae=0.99, isoforest=0.99, rules_soft_count=5.0,
         )
+        _, decision = probability_to_decision(prob)
         assert decision in ("REVIEW", "BLOCK")
 
     def test_low_scores_tend_toward_allow(self):
-        """All-zero model scores → ALLOW decision."""
+        """All-zero model scores → low probability → ALLOW decision."""
         ml = MetaLearner()
         X, y = self._make_data()
         ml.train(X, y)
-        _, _, decision = ml.predict_single(
+        prob, _ = ml.predict_single(
             lgbm=0.0, xgb=0.0, catboost=0.0, lstm=0.0,
             ae=0.0, isoforest=0.0, rules_soft_count=0.0,
         )
+        _, decision = probability_to_decision(prob)
         assert decision in ("ALLOW", "REVIEW")
 
 

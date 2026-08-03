@@ -5,35 +5,19 @@ LR stacking: 8 inputs from L2 models → final fraud probability.
 Isotonic calibration: non-parametric, better than Platt for complex
 imbalanced fraud distributions (Platt assumes sigmoid shape).
 Risk score: multiply calibrated probability × 1000 → integer 0-1000.
-Thresholds: 0-299=ALLOW, 300-699=REVIEW, 700-1000=BLOCK.
+Decision thresholds are per-rail — see src/inference/decision_engine.py.
 Out-of-fold stacking: meta-learner trains on held-out fold predictions only.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
-import json
-
 import numpy as np
-from sklearn.calibration import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 
-
-# ── Risk score constants ──────────────────────────────────────────────────────
-ALLOW_THRESHOLD  = 300
-REVIEW_THRESHOLD = 700
-
-Decision = str  # "ALLOW" | "REVIEW" | "BLOCK"
-
-
-def probability_to_decision(prob: float) -> Decision:
-    score = int(round(prob * 1000))
-    if score < ALLOW_THRESHOLD:
-        return "ALLOW"
-    if score < REVIEW_THRESHOLD:
-        return "REVIEW"
-    return "BLOCK"
+from fraud_detection.src.inference.calibrator import IsotonicCalibrator
 
 
 # ── Meta-learner ─────────────────────────────────────────────────────────────
@@ -64,7 +48,7 @@ class MetaLearner:
             max_iter=1000,
             random_state=42,
         )
-        self._calibrator: Optional[IsotonicRegression] = None
+        self._calibrator: Optional[IsotonicCalibrator] = None
         self._is_fitted = False
 
     def train(
@@ -90,7 +74,7 @@ class MetaLearner:
         Isotonic beats Platt for fraud: non-parametric, handles non-sigmoid shapes.
         """
         raw_probs = self._lr.predict_proba(L2_val)[:, 1]
-        self._calibrator = IsotonicRegression(out_of_bounds="clip")
+        self._calibrator = IsotonicCalibrator()
         self._calibrator.fit(raw_probs, y_val)
 
     def predict_proba(self, L2_preds: np.ndarray) -> np.ndarray:
@@ -98,7 +82,7 @@ class MetaLearner:
         assert self._is_fitted, "MetaLearner not trained"
         raw = self._lr.predict_proba(L2_preds)[:, 1]
         if self._calibrator is not None:
-            return self._calibrator.predict(raw)
+            return self._calibrator.transform(raw)
         return raw
 
     def predict_single(
@@ -111,16 +95,17 @@ class MetaLearner:
         isoforest: float = 0.0,
         rules_soft_count: float = 0.0,
         user_is_cold_start: float = 0.0,
-    ) -> tuple[float, int, Decision]:
+    ) -> tuple[float, int]:
         """
-        Returns (probability, risk_score_int, decision).
+        Returns (probability, risk_score_int).
+        Decision is made by the caller via decision_engine.probability_to_decision().
         risk_score_int: 0-1000 integer (industry standard).
         """
         X = np.array([[lgbm, xgb, catboost, lstm, ae, isoforest,
                         rules_soft_count, user_is_cold_start]])
         prob = float(self.predict_proba(X)[0])
         score = int(round(prob * 1000))
-        return prob, score, probability_to_decision(prob)
+        return prob, score
 
     def save(self, path: Path) -> None:
         """Save model params as JSON — no pickle, no arbitrary code execution risk."""
@@ -132,8 +117,7 @@ class MetaLearner:
             "lr_classes": self._lr.classes_.tolist() if self._is_fitted else None,
         }
         if self._calibrator is not None:
-            payload["iso_X_thresholds"] = self._calibrator.X_thresholds_.tolist()
-            payload["iso_y_thresholds"] = self._calibrator.y_thresholds_.tolist()
+            payload["calibrator"] = self._calibrator.to_dict()
         path.write_text(json.dumps(payload))
 
     @classmethod
@@ -148,10 +132,14 @@ class MetaLearner:
             obj._lr.classes_ = np.array(data["lr_classes"])
             obj._is_fitted = True
 
-        if "iso_X_thresholds" in data:
-            obj._calibrator = IsotonicRegression(out_of_bounds="clip")
-            obj._calibrator.X_thresholds_ = np.array(data["iso_X_thresholds"])
-            obj._calibrator.y_thresholds_ = np.array(data["iso_y_thresholds"])
+        if "calibrator" in data:
+            obj._calibrator = IsotonicCalibrator.from_dict(data["calibrator"])
+        elif "iso_X_thresholds" in data:
+            # backward compat: JSON written before calibrator.py extraction
+            obj._calibrator = IsotonicCalibrator.from_dict({
+                "X_thresholds": data["iso_X_thresholds"],
+                "y_thresholds": data["iso_y_thresholds"],
+            })
 
         return obj
 

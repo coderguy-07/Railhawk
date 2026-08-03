@@ -14,6 +14,7 @@ from typing import Any, Optional
 import numpy as np
 import structlog
 
+from fraud_detection.src.inference.decision_engine import probability_to_decision
 from fraud_detection.src.inference.protocols import AnomalyScorer, GBMPredictor, SequencePredictor
 from fraud_detection.src.models.ensemble import MetaLearner
 from fraud_detection.src.models.rules_engine import HARD_BLOCK, PASS, SOFT_BLOCK, RulesEngine
@@ -115,7 +116,7 @@ async def score(
 
     # ── Layer 3: Meta-learner + calibration ──────────────────────────────────
     user_cold_start = float(features.get("user_is_cold_start", 0.0))
-    prob, risk_int, decision = registry.meta.predict_single(
+    prob, _score = registry.meta.predict_single(
         lgbm=lgbm_score,
         xgb=xgb_score,
         catboost=catboost_score,
@@ -125,6 +126,7 @@ async def score(
         rules_soft_count=rules_soft_count,
         user_is_cold_start=user_cold_start,
     )
+    risk_int, decision = probability_to_decision(prob, rail)
 
     # Override ALLOW → REVIEW if rules returned SOFT_BLOCK
     if rule_action == SOFT_BLOCK and decision == "ALLOW":
