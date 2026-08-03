@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fraud-detection"
-version = "0.1.0"
+version = "0.5.0"
 description = "Enterprise fraud detection — iServeU multi-rail (UPI/AEPS/DMT/Cards/Loans)"
 requires-python = ">=3.11"
 dependencies = [
