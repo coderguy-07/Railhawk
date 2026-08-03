@@ -103,6 +103,8 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
   "risk_score_int": 42,
   "model_scores": {
     "lightgbm": 0.038,
+    "xgboost": 0.041,
+    "catboost": 0.035,
     "lstm": 0.051,
     "autoencoder": 0.029
   },
@@ -132,7 +134,7 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
 | `decision` | enum | `ALLOW` · `REVIEW` · `BLOCK` |
 | `risk_score` | float 0–1 | Calibrated fraud probability |
 | `risk_score_int` | int 0–1000 | `round(risk_score × 1000)` |
-| `model_scores` | object | Raw L2 model probabilities |
+| `model_scores` | object | Raw L2 model probabilities; `xgboost`/`catboost` are `null` when not loaded |
 | `rules_triggered` | array | Rules that fired (with reason codes) |
 | `top_reasons` | array | Top-5 TreeSHAP feature contributions |
 | `latency_ms` | float | Server-side processing time |

@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -39,22 +39,19 @@ log = structlog.get_logger(__name__)
 router = APIRouter()
 
 
-@router.post("/transaction/score", response_model=TransactionScoreResponse)
+@router.post("/transaction/score", response_model=TransactionScoreResponse, response_model_exclude_none=True)
 async def score_transaction(
     req: TransactionScoreRequest,
     background_tasks: BackgroundTasks,
     request: Request,
-) -> JSONResponse:
+) -> TransactionScoreResponse:
     t0 = time.perf_counter()
     state = request.app.state.app_state
     registry = state.registry
     redis = state.redis
 
     if not registry.is_ready():
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Models not yet loaded"},
-        )
+        raise HTTPException(status_code=503, detail="Models not yet loaded")
 
     # ── 1. Fetch features from store (~24ms target) ───────────────────────────
     try:
@@ -154,7 +151,7 @@ async def score_transaction(
     except asyncio.TimeoutError:
         background_tasks.add_task(_store_audit_and_shap, **audit_kwargs)
 
-    return JSONResponse(content=result)
+    return TransactionScoreResponse(**result)
 
 
 @retry(

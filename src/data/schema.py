@@ -242,7 +242,7 @@ class TransactionScoreResponse(BaseModel):
     decision: Literal["ALLOW", "REVIEW", "BLOCK"]
     risk_score: float = Field(..., ge=0.0, le=1.0)
     risk_score_int: int = Field(..., ge=0, le=1000)
-    model_scores: dict[str, float]
+    model_scores: dict[str, Optional[float]]  # optional models (xgb/catboost) are null when not loaded
     rules_triggered: list[dict]
     top_reasons: list[ScoredReason]
     latency_ms: float
