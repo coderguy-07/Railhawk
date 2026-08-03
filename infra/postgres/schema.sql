@@ -37,6 +37,10 @@ CREATE INDEX IF NOT EXISTS idx_txn_rail_ts
     ON transactions (rail, timestamp_utc DESC);
 
 -- ── model_decisions (full audit log — every scoring decision) ─────────────────
+-- TODO: enforce WORM at DB layer — run migrations/001_worm_model_decisions.sql to revoke
+-- UPDATE on model_decisions from the app role. Immutable fields are protected by record_hash
+-- (SHA-256), but DB-level REVOKE closes the threat model for compromised app credentials.
+-- Mutable columns (shap_stored, confirmed_fraud) remain updatable by design.
 CREATE TABLE IF NOT EXISTS model_decisions (
     id                      BIGSERIAL PRIMARY KEY,
     audit_id                UUID         NOT NULL DEFAULT gen_random_uuid(),

@@ -37,9 +37,6 @@ from fraud_detection.src.inference.predictor import score
 log = structlog.get_logger(__name__)
 router = APIRouter()
 
-# Injected by main.py lifespan — None in test environments where it's patched away
-_pg_pool = None
-
 
 @router.post("/transaction/score", response_model=TransactionScoreResponse)
 async def score_transaction(
@@ -73,11 +70,12 @@ async def score_transaction(
             )
             velocity_task = query_card_velocity(redis, req.card_token or req.customer_id_hash)
             agent_vel_task = query_agent_velocity(redis, req.agent_id or "none")
+            user_vel_task = query_user_velocity(redis, req.customer_id_hash)
 
-            (tier2_profiles, confidence), card_vel, agent_vel = await asyncio.gather(
-                profiles_task, velocity_task, agent_vel_task
+            (tier2_profiles, confidence), card_vel, agent_vel, user_vel = await asyncio.gather(
+                profiles_task, velocity_task, agent_vel_task, user_vel_task
             )
-            velocity_features = {**card_vel, **agent_vel}
+            velocity_features = {**card_vel, **agent_vel, **user_vel}
 
     except asyncio.TimeoutError:
         log.warning("feature_fetch_timeout", txn_id=req.transaction_id)
@@ -98,6 +96,7 @@ async def score_transaction(
         req=req,
         tier2_profiles=tier2_profiles,
         velocity_features=velocity_features,
+        cross_rail_risk=tier2_profiles.get("cross_rail", {}),
         ip_risk_features=ip_risk,
         now_epoch=time.time(),
     )
@@ -144,6 +143,7 @@ async def score_transaction(
         customer_id_hash=req.customer_id_hash,
         model_version=registry.model_version,
         req_data=req_data,
+        pg_pool=getattr(state, "pg_pool", None),
         redis=redis,
         card_id=req.card_token,
         agent_id=req.agent_id,
@@ -167,6 +167,7 @@ async def _write_audit_record(
     result: dict[str, Any],
     model_version: str,
     customer_id_hash: str,
+    pg_pool: Any | None = None,
     *,
     rail: str = "unknown",
     amount_inr: float = 0.0,
@@ -192,7 +193,7 @@ async def _write_audit_record(
         }, sort_keys=True).encode()
     ).hexdigest()
 
-    if _pg_pool is None:
+    if pg_pool is None:
         # No pool: log only (test env or Postgres unavailable at startup)
         log.info(
             "audit_stored",
@@ -205,7 +206,7 @@ async def _write_audit_record(
         )
         return
 
-    async with _pg_pool.acquire() as conn:
+    async with pg_pool.acquire() as conn:
         async with conn.transaction():
             # Upsert parent transaction row (FK target)
             await conn.execute(
@@ -266,6 +267,7 @@ async def _store_audit_and_shap(
     customer_id_hash: str,
     model_version: str,
     req_data: dict[str, Any] | None = None,
+    pg_pool: Any | None = None,
     redis: Any | None = None,
     card_id: str | None = None,
     agent_id: str | None = None,
@@ -278,7 +280,7 @@ async def _store_audit_and_shap(
     rd = req_data or {}
     try:
         await _write_audit_record(
-            txn_id, result, model_version, customer_id_hash,
+            txn_id, result, model_version, customer_id_hash, pg_pool,
             rail=rd.get("rail", "unknown"),
             amount_inr=float(rd.get("amount_inr", 0.0)),
             channel=rd.get("channel", "unknown"),

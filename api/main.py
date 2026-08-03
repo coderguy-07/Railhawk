@@ -6,7 +6,7 @@ Middleware stack (order matters):
 
 Model loading: ThreadPoolExecutor at lifespan startup (non-blocking).
 Redis: ConnectionPool with 10ms socket timeout + fail-open pattern.
-Postgres: asyncpg pool for audit trail writes (injected into transaction module).
+Postgres: asyncpg pool for audit trail writes (passed via app.state.app_state.pg_pool).
 """
 from __future__ import annotations
 
@@ -108,13 +108,10 @@ async def lifespan(app: FastAPI):
             command_timeout=5.0,
         )
         state.pg_pool = pg_pool
-        # Inject into transaction module so _write_audit_record can access it
-        transaction._pg_pool = pg_pool
         log.info("postgres_pool_created")
     except Exception as exc:
         log.warning("postgres_pool_failed", error=str(exc))
         state.pg_pool = None
-        transaction._pg_pool = None
 
     # Feature store + MaxMind
     state.feature_store = FeatureStore(redis, timeout_seconds=0.018)

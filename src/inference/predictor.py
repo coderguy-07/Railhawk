@@ -122,7 +122,7 @@ async def score(
         catboost=catboost_score,
         lstm=lstm_score,
         ae=ae_score,
-        isoforest=ae_score,
+        isoforest=ae_score,  # TODO: replace with real IsolationForest model
         rules_soft_count=rules_soft_count,
         user_is_cold_start=user_cold_start,
     )
