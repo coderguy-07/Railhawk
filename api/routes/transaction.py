@@ -40,6 +40,22 @@ log = structlog.get_logger(__name__)
 router = APIRouter()
 
 
+def _write_merchant_score_to_file(vpa_hash: str, score: float) -> None:
+    """Write/update merchant fraud score in shared JSON file (staging file mode)."""
+    path = os.path.expanduser(
+        os.getenv("FRAUD_SCORE_FILE", "~/kg-data/scores/merchant_scores.json")
+    )
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        data = {}
+    data[vpa_hash] = score
+    with open(path, "w") as f:
+        json.dump(data, f)
+
+
 @router.post("/transaction/score", response_model=TransactionScoreResponse, response_model_exclude_none=True)
 async def score_transaction(
     req: TransactionScoreRequest,
@@ -380,7 +396,7 @@ async def _store_audit_and_shap(
         except Exception:
             pass  # velocity loss is non-critical; audit record already written above
 
-        # Write latest fraud score per merchant for TAPS enrichment (Direction 2)
+        # Direction 2 (prod): write merchant fraud score to Redis for TAPS
         if vpa_receiver_hash:
             try:
                 await redis.set(
@@ -390,3 +406,14 @@ async def _store_audit_and_shap(
                 )
             except Exception:
                 pass
+
+    # Direction 2 (staging): write score to file when TAPS_SOURCE=file and Redis absent
+    elif vpa_receiver_hash and os.getenv("TAPS_SOURCE") == "file":
+        try:
+            await asyncio.to_thread(
+                _write_merchant_score_to_file,
+                vpa_receiver_hash,
+                float(result.get("risk_score", 0.0)),
+            )
+        except Exception:
+            pass
