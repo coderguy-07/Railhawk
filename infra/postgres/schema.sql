@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     amount_inr             NUMERIC(14,2) NOT NULL,
     currency_code          CHAR(3)      NOT NULL DEFAULT 'INR',
     customer_id_hash       VARCHAR(64)  NOT NULL,
+    client_id              VARCHAR(64),             -- BaaS tenant identifier
     card_token             VARCHAR(64),
     bin_8                  VARCHAR(8),
     pan_last4              CHAR(4),
@@ -52,6 +53,9 @@ CREATE TABLE IF NOT EXISTS model_decisions (
     lgbm_score              REAL,
     lstm_score              REAL,
     ae_score                REAL,
+    xgb_score               REAL,
+    catboost_score          REAL,
+    client_id               VARCHAR(64),            -- BaaS tenant identifier
     rules_triggered         JSONB        NOT NULL DEFAULT '[]',
     top_reasons             JSONB        NOT NULL DEFAULT '[]',
     model_version           VARCHAR(32)  NOT NULL,

@@ -202,6 +202,7 @@ class TransactionScoreRequest(BaseModel):
     amount_inr: Decimal = Field(..., ge=Decimal("0.01"))
     currency_code: str = Field(default="INR")
     customer_id_hash: str
+    client_id: Optional[str] = Field(None, max_length=64, description="BaaS tenant identifier")
     aadhaar_last4: Optional[str] = None
     card_token: Optional[str] = None
     bin_8: Optional[str] = None
