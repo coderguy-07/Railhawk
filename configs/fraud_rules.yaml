@@ -195,6 +195,90 @@ rules:
     reason_code: CARD_002
     description: "High-value ecommerce without 3DS authentication"
 
+  # ── TAPS pattern signals (batch-detected, 5-min cadence) ─────────────────────
+  # Binary flags (0.0 / 1.0) written by TAPS pattern_detector → Redis/file.
+  # SOFT_BLOCK for single signals (batch signals have higher FP rate than real-time).
+  # HARD_BLOCK on multi-signal composites — combination indicates organized fraud.
+
+  - id: taps_velocity_spike
+    enabled: true
+    condition:
+      type: single
+      field: taps_velocity_spike
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: TAPS_001
+    description: "TAPS: merchant transaction velocity anomaly detected in last 5-min window"
+
+  - id: taps_concentration
+    enabled: true
+    condition:
+      type: single
+      field: taps_concentration
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: TAPS_002
+    description: "TAPS: merchant receiving from abnormally concentrated sender pool — mule indicator"
+
+  - id: taps_rapid_succession
+    enabled: true
+    condition:
+      type: single
+      field: taps_rapid_succession
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: TAPS_003
+    description: "TAPS: rapid succession transactions detected on this entity"
+
+  - id: taps_high_error_rate
+    enabled: true
+    condition:
+      type: single
+      field: taps_high_error_rate
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: TAPS_004
+    description: "TAPS: elevated transaction error/failure rate — possible credential testing"
+
+  - id: taps_cross_merchant
+    enabled: true
+    condition:
+      type: single
+      field: taps_cross_merchant
+      operator: eq
+      threshold: 1.0
+    action: SOFT_BLOCK
+    reason_code: TAPS_005
+    description: "TAPS: cross-merchant fund chaining detected — circular flow pattern"
+
+  - id: taps_velocity_plus_concentration
+    enabled: true
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: taps_velocity_spike, operator: eq, threshold: 1.0}
+        - {field: taps_concentration, operator: eq, threshold: 1.0}
+    action: HARD_BLOCK
+    reason_code: TAPS_006
+    description: "TAPS: velocity spike + merchant concentration — high-confidence mule network"
+
+  - id: taps_rapid_plus_errors
+    enabled: true
+    condition:
+      type: composite
+      logic: AND
+      sub_conditions:
+        - {field: taps_rapid_succession, operator: eq, threshold: 1.0}
+        - {field: taps_high_error_rate, operator: eq, threshold: 1.0}
+    action: HARD_BLOCK
+    reason_code: TAPS_007
+    description: "TAPS: rapid succession + high error rate — systematic credential attack pattern"
+
 # ── Segment definitions ───────────────────────────────────────────────────────
 segments:
   corporate_cards:
