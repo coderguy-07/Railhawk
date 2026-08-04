@@ -154,6 +154,7 @@ async def build_features_online(
     cross_rail_risk: Optional[dict] = None,
     ip_risk_features: Optional[dict[str, Any]] = None,
     now_epoch: Optional[float] = None,
+    taps_patterns: Optional[dict[str, float]] = None,
 ) -> dict[str, float]:
     """
     Assemble all 466 features for online inference.
@@ -276,6 +277,14 @@ async def build_features_online(
         all_features["cross_rail_risk_level"] = risk_level_map.get(
             str(cross_rail_risk.get("risk_level", "NORMAL")), 0.0
         )
+
+    # TAPS pattern signals
+    taps = taps_patterns or {}
+    all_features["taps_velocity_spike"]   = taps.get("taps_velocity_spike", 0.0)
+    all_features["taps_concentration"]    = taps.get("taps_concentration", 0.0)
+    all_features["taps_rapid_succession"] = taps.get("taps_rapid_succession", 0.0)
+    all_features["taps_high_error_rate"]  = taps.get("taps_high_error_rate", 0.0)
+    all_features["taps_cross_merchant"]   = taps.get("taps_cross_merchant_chaining", 0.0)
 
     return all_features
 

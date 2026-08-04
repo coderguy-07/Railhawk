@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 from typing import Any
 
@@ -54,6 +55,7 @@ async def score_transaction(
         raise HTTPException(status_code=503, detail="Models not yet loaded")
 
     # ── 1. Fetch features from store (~24ms target) ───────────────────────────
+    taps_patterns: dict[str, float] = {}
     try:
         async with asyncio.timeout(0.030):
             profiles_task = state.feature_store.fetch(
@@ -69,9 +71,15 @@ async def score_transaction(
             velocity_task = query_card_velocity(redis, req.card_token or req.customer_id_hash)
             agent_vel_task = query_agent_velocity(redis, req.agent_id or "none")
             user_vel_task = query_user_velocity(redis, req.customer_id_hash)
+            taps_task = state.feature_store.fetch_taps_patterns(
+                vpa_hash=req.vpa_sender_hash,
+                mobile_hash=req.customer_id_hash,
+            )
 
-            (tier2_profiles, confidence), card_vel, agent_vel, user_vel = await asyncio.gather(
-                profiles_task, velocity_task, agent_vel_task, user_vel_task
+            (tier2_profiles, confidence), card_vel, agent_vel, user_vel, taps_patterns = (
+                await asyncio.gather(
+                    profiles_task, velocity_task, agent_vel_task, user_vel_task, taps_task
+                )
             )
             velocity_features = {**card_vel, **agent_vel, **user_vel}
 
@@ -97,6 +105,7 @@ async def score_transaction(
         cross_rail_risk=tier2_profiles.get("cross_rail", {}),
         ip_risk_features=ip_risk,
         now_epoch=time.time(),
+        taps_patterns=taps_patterns,
     )
 
     # ── 4. Blocklist check (O(1) Redis SISMEMBER) ─────────────────────────────

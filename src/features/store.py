@@ -9,7 +9,11 @@ Fail-open: Redis timeout/error → return zero-velocity defaults + LOW confidenc
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -189,6 +193,48 @@ class Tier2Store:
         return _decode_hash(raw) if raw else {"risk_level": "NORMAL", "triggered_rail": None}
 
 
+# ── TAPS file-mode cache (staging: reads pattern_results.json) ───────────────
+
+class _TapsFileCache:
+    """
+    Inverted index: sha256(entity) → set(pattern_ids).
+    Built from pattern_results.json; reloaded every reload_secs.
+    Hashing entities matches the sha256 keys used in Redis mode.
+    """
+
+    def __init__(self, path: str, reload_secs: int) -> None:
+        self._path = path
+        self._reload_secs = reload_secs
+        self._index: dict[str, set[str]] = {}
+        self._loaded_at: float = 0.0
+        self._lock = asyncio.Lock()
+
+    async def get_patterns(self, entity_hash: str) -> set[str]:
+        async with self._lock:
+            if time.time() - self._loaded_at > self._reload_secs:
+                await asyncio.to_thread(self._reload)
+        return self._index.get(entity_hash, set())
+
+    def _reload(self) -> None:
+        try:
+            with open(self._path) as f:
+                data = json.load(f)
+            index: dict[str, set[str]] = {}
+            for pid, result in data.items():
+                if pid == "_summary" or not isinstance(result, dict):
+                    continue
+                for match in result.get("matches", []):
+                    for entity in match.get("entities", []):
+                        if not isinstance(entity, str) or not entity:
+                            continue
+                        h = hashlib.sha256(entity.encode()).hexdigest()
+                        index.setdefault(h, set()).add(pid)
+            self._index = index
+            self._loaded_at = time.time()
+        except Exception:
+            pass  # keep stale index on error; fail-open
+
+
 # ── Combined feature store (used by inference predictor) ─────────────────────
 
 class FeatureStore:
@@ -199,9 +245,61 @@ class FeatureStore:
     """
 
     def __init__(self, redis: Redis, timeout_seconds: float = 0.018) -> None:
+        self._redis = redis
         self._tier1 = Tier1Store(redis)
         self._tier2 = Tier2Store(redis)
         self._timeout = timeout_seconds
+
+        self._taps_source = os.getenv("TAPS_SOURCE", "redis")
+        if self._taps_source == "file":
+            _path = os.path.expanduser(
+                os.getenv("TAPS_PATTERN_FILE", "~/kg-data/patterns/pattern_results.json")
+            )
+            _reload_secs = int(os.getenv("TAPS_FILE_RELOAD_SECS", "300"))
+            self._taps_file_cache: Optional[_TapsFileCache] = _TapsFileCache(_path, _reload_secs)
+        else:
+            self._taps_file_cache = None
+
+    async def fetch_taps_patterns(
+        self,
+        vpa_hash: Optional[str] = None,
+        mobile_hash: Optional[str] = None,
+    ) -> dict[str, float]:
+        """
+        Fetch TAPS pattern signals for an entity.
+
+        Both modes use sha256 keys:
+          redis mode — keys written by redis_pattern_writer.py (sha256 of raw entity)
+          file mode  — _TapsFileCache builds index with sha256 of raw entity
+        vpa_hash and mobile_hash from TransactionScoreRequest are already sha256.
+        """
+        if self._taps_source == "file":
+            if self._taps_file_cache is None:
+                return {}
+            patterns: set[str] = set()
+            for h in filter(None, [vpa_hash, mobile_hash]):
+                patterns |= await self._taps_file_cache.get_patterns(h)
+            return {f"taps_{p}": 1.0 for p in patterns}
+
+        # Redis mode
+        keys = []
+        if vpa_hash:
+            keys.append(f"taps:merchant:{vpa_hash}:patterns")
+        if mobile_hash:
+            keys.append(f"taps:account:{mobile_hash}:patterns")
+        if not keys:
+            return {}
+        try:
+            async with asyncio.timeout(0.005):
+                raw_results = await asyncio.gather(*[self._redis.hgetall(k) for k in keys])
+            merged: dict[str, float] = {}
+            for raw in raw_results:
+                for k, v in raw.items():
+                    key_str = k.decode() if isinstance(k, bytes) else k
+                    merged[f"taps_{key_str}"] = float(v.decode() if isinstance(v, bytes) else v)
+            return merged
+        except Exception:
+            return {}
 
     async def fetch(
         self,
@@ -215,7 +313,6 @@ class FeatureStore:
         aadhaar_hash: Optional[str] = None,
         txn_ts_epoch: Optional[float] = None,
     ) -> tuple[dict[str, Any], str]:
-        import asyncio
         try:
             async with asyncio.timeout(self._timeout):
                 # Tier 2: entity profiles
