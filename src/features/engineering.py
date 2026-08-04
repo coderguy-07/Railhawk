@@ -348,6 +348,13 @@ def build_features_offline(row: dict[str, Any]) -> dict[str, float]:
     features["cvv_mismatch_flag"] = 1.0 if row.get("cvv_result") == "no_match" else 0.0
     features["three_ds_absent"] = 1.0 if row.get("three_ds_result") in ("not_attempted", None) else 0.0
 
+    # TAPS pattern signals (pre-joined from pattern_results; 0.0 if absent)
+    features["taps_velocity_spike"]   = float(row.get("taps_velocity_spike") or 0.0)
+    features["taps_concentration"]    = float(row.get("taps_concentration") or 0.0)
+    features["taps_rapid_succession"] = float(row.get("taps_rapid_succession") or 0.0)
+    features["taps_high_error_rate"]  = float(row.get("taps_high_error_rate") or 0.0)
+    features["taps_cross_merchant"]   = float(row.get("taps_cross_merchant") or 0.0)
+
     return features
 
 

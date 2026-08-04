@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -39,6 +40,8 @@ from fraud_detection.src.inference.predictor import score
 log = structlog.get_logger(__name__)
 router = APIRouter()
 
+_score_file_lock = threading.Lock()
+
 
 def _write_merchant_score_to_file(vpa_hash: str, score: float) -> None:
     """Write/update merchant fraud score in shared JSON file (staging file mode)."""
@@ -46,14 +49,15 @@ def _write_merchant_score_to_file(vpa_hash: str, score: float) -> None:
         os.getenv("FRAUD_SCORE_FILE", "~/kg-data/scores/merchant_scores.json")
     )
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        data = {}
-    data[vpa_hash] = score
-    with open(path, "w") as f:
-        json.dump(data, f)
+    with _score_file_lock:
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            data = {}
+        data[vpa_hash] = score
+        with open(path, "w") as f:
+            json.dump(data, f)
 
 
 @router.post("/transaction/score", response_model=TransactionScoreResponse, response_model_exclude_none=True)
