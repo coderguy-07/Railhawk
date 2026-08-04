@@ -145,6 +145,7 @@ async def score_transaction(
         card_id=req.card_token,
         agent_id=req.agent_id,
         client_id=req.client_id,
+        trace_id=getattr(request.state, "trace_id", None),
     )
     try:
         async with asyncio.timeout(0.050):
@@ -173,6 +174,7 @@ async def _write_audit_record(
     data_source: str = "synthetic",
     timestamp_utc: str | None = None,
     client_id: str | None = None,
+    trace_id: str | None = None,
 ) -> Any | None:
     model_scores = result.get("model_scores") or {}
     record_hash = hashlib.sha256(
@@ -205,6 +207,7 @@ async def _write_audit_record(
             model_version=model_version,
             customer_id_hash=customer_id_hash,
             record_hash=record_hash,
+            trace_id=trace_id,
         )
         return None
 
@@ -230,11 +233,11 @@ async def _write_audit_record(
                      lgbm_score, lstm_score, ae_score, xgb_score, catboost_score,
                      rules_triggered, top_reasons,
                      model_version, latency_ms, confidence,
-                     customer_id_hash, rail, client_id, record_hash)
+                     customer_id_hash, rail, client_id, record_hash, trace_id)
                 VALUES
                     ($1, $2, $3, $4, $5, $6, $7, $8, $9,
                      $10::jsonb, $11::jsonb,
-                     $12, $13, $14, $15, $16, $17, $18)
+                     $12, $13, $14, $15, $16, $17, $18, $19)
                 RETURNING audit_id
                 """,
                 txn_id,
@@ -255,6 +258,7 @@ async def _write_audit_record(
                 rail,
                 client_id,
                 record_hash,
+                trace_id,
             )
 
     audit_id = row["audit_id"] if row else None
@@ -265,6 +269,7 @@ async def _write_audit_record(
         decision=result.get("decision"),
         model_version=model_version,
         record_hash=record_hash,
+        trace_id=trace_id,
     )
     return audit_id
 
@@ -314,6 +319,7 @@ async def _store_audit_and_shap(
     card_id: str | None = None,
     agent_id: str | None = None,
     client_id: str | None = None,
+    trace_id: str | None = None,
 ) -> None:
     """
     Store audit record + SHAP explanations + wire velocity counters.
@@ -331,6 +337,7 @@ async def _store_audit_and_shap(
             data_source=rd.get("data_source", "synthetic"),
             timestamp_utc=rd.get("timestamp_utc"),
             client_id=client_id,
+            trace_id=trace_id,
         )
     except Exception as e:
         log.error(

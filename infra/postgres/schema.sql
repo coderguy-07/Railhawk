@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS model_decisions (
     shap_stored             BOOLEAN      NOT NULL DEFAULT FALSE,
     record_hash             VARCHAR(64),            -- SHA-256 of all fields (tamper detection)
     confirmed_fraud         BOOLEAN,               -- populated on label arrival
+    trace_id                VARCHAR(128),           -- TPS correlation ID (X-Trace-ID header passthrough)
     CONSTRAINT fk_txn FOREIGN KEY (transaction_id) REFERENCES transactions (transaction_id)
                        ON DELETE RESTRICT
 );

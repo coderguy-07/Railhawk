@@ -209,9 +209,18 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=_ALLOWED_HOSTS)
 
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next) -> Response:
-    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    # Accept TPS correlation ID (X-Trace-ID preferred; X-Request-ID fallback; generate if absent)
+    trace_id = (
+        request.headers.get("X-Trace-ID")
+        or request.headers.get("X-Request-ID")
+        or str(uuid.uuid4())
+    )
+    request.state.trace_id = trace_id
+    structlog.contextvars.bind_contextvars(trace_id=trace_id)
     response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
+    structlog.contextvars.unbind_contextvars("trace_id")
+    response.headers["X-Trace-ID"] = trace_id
+    response.headers["X-Request-ID"] = trace_id  # backwards compat
     return response
 
 
