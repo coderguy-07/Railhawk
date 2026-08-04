@@ -9,12 +9,12 @@
 
 | Document | Description |
 |----------|-------------|
-| [Architecture](docs/architecture.md) | 3-layer decision engine, feature store tiers, latency budget |
+| [Architecture](docs/architecture.md) | 3-layer decision engine, feature store tiers, latency budget, Kafka feedback loop |
 | [Feature Catalog](docs/features.md) | 466 features across 9 layers, Redis key schema, training-serving parity |
-| [Model Reference](docs/models.md) | LightGBM, LSTM-ONNX, Autoencoder, GNN, Meta-learner |
-| [Training Guide](docs/training.md) | Temporal splits, Optuna HPO, evaluation gates, MLflow |
-| [API Reference](docs/api-reference.md) | Endpoint schemas, auth, error codes, latency SLAs |
-| [Compliance](docs/compliance.md) | PCI-DSS, RBI, Aadhaar Act §29, data localisation |
+| [Model Reference](docs/models.md) | All 6 L2 models, ensemble diversity rationale, Meta-learner |
+| [Training Guide](docs/training.md) | 7-phase pipeline, temporal splits, Optuna HPO, evaluation gates, MLflow |
+| [API Reference](docs/api-reference.md) | Endpoint schemas, auth, `client_id` BaaS field, error codes, latency SLAs |
+| [Compliance](docs/compliance.md) | PCI-DSS, RBI, Aadhaar Act §29, data localisation, chargeback feedback |
 | [Operations](docs/operations.md) | Docker stack, deployment, monitoring, runbooks |
 | [Data Sources](docs/data.md) | Schema, synthetic generator, external datasets, cleaning |
 
@@ -32,15 +32,16 @@ POST /v1/transaction/score  (< 100ms P95)
 │  HARD_BLOCK → return immediately             │
 └──────────────────┬──────────────────────────┘
                    │ PASS
-     ┌─────────────┼─────────────┐
-     ▼             ▼             ▼   asyncio.gather
-┌──────────┐ ┌──────────┐ ┌──────────────┐
-│ LightGBM │ │   LSTM   │ │ Autoencoder  │
-│ per-rail │ │ ONNX RT  │ │ legit-only   │
-│ TreeSHAP │ │ ~6ms CPU │ │ anomaly score│
-└────┬─────┘ └────┬─────┘ └─────┬────────┘
-     └────────────┼─────────────┘
-                  ▼
+     ┌──────┬──────┼──────┬──────┬──────┐
+     ▼      ▼      ▼      ▼      ▼      ▼   asyncio.gather (6 parallel)
+┌────────┐┌─────┐┌──────┐┌────┐┌────┐┌───────────┐
+│LightGBM││ XGB ││CatBst││LSTM││ AE ││IsoForest  │
+│per-rail││opt. ││opt.  ││ONNX││legit││ONNX (opt.)│
+│TreeSHAP││~5ms ││~5ms  ││~6ms││~4ms││~3ms       │
+└───┬────┘└──┬──┘└──┬───┘└─┬──┘└─┬──┘└───┬───────┘
+    └────────┴───────┴──────┴─────┴───────┘
+                         │ 6 scores (opt. fall back to lgbm/ae)
+                         ▼
 ┌─────────────────────────────────────────────┐
 │  LAYER 3: META-LEARNER  (< 2ms)             │
 │  LR stacking → Isotonic calibration         │
@@ -48,7 +49,8 @@ POST /v1/transaction/score  (< 100ms P95)
 └─────────────────────────────────────────────┘
           │
           ├─── Background: SHAP + audit → PostgreSQL
-          └─── Background: GNN ring detection (async)
+          ├─── Background: GNN ring detection (async)
+          └─── Kafka: chargebacks → confirmed_fraud labels → retrain
 ```
 
 ---
@@ -142,19 +144,21 @@ fraud_detection/
 ├── src/
 │   ├── data/           # Schema, generator, loader, cleaner
 │   ├── features/       # 9-layer feature pipeline + Redis store
-│   ├── models/         # LightGBM, LSTM, AE, GNN, ensemble
-│   ├── training/       # Splitter, evaluator, Optuna optimizer
+│   ├── models/         # LightGBM, XGBoost, CatBoost, LSTM, AE, IsoForest, GNN, ensemble
+│   ├── training/       # 7-phase trainer, splitter, evaluator, Optuna optimizer
 │   ├── inference/      # Parallel predictor + model protocols
 │   ├── cross_rail/     # Unified risk store + propagator
-│   └── monitoring/     # PSI drift detector
+│   └── monitoring/     # PSI drift detector, alerting, agent monitor
 ├── api/
 │   ├── main.py         # FastAPI app with lifespan model loading
 │   └── routes/         # /v1/transaction/score, /health/*
+├── kafka/
+│   └── chargeback_consumer.py  # Kafka → confirmed_fraud label feedback loop
 ├── configs/
 │   └── fraud_rules.yaml  # YAML hotpatch rules (reload on SIGHUP)
 ├── infra/
 │   ├── docker/         # Multi-stage Dockerfile + docker-compose
-│   ├── postgres/       # Schema + indexes
+│   ├── postgres/       # Schema + migrations (001: WORM, 002: xgb/catboost/client_id)
 │   └── prometheus/     # Scrape config + alert rules
 ├── docs/               # This documentation
 ├── tests/

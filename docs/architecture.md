@@ -61,6 +61,15 @@ Transaction arrives at POST /v1/transaction/score
         │  • GNN ring detection     │
         │  • Cross-rail propagation │
         └───────────────────────────┘
+
+     Kafka (separate process, not hot path)
+        ┌───────────────────────────┐
+        │  fraud.chargebacks topic  │
+        │  → confirmed_fraud labels │
+        │  → transactions updated   │
+        │  → trainer picks up next  │
+        │    weekly retraining run  │
+        └───────────────────────────┘
 ```
 
 ---

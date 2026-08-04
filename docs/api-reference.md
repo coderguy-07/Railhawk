@@ -42,6 +42,7 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
   "amount_inr": "5000.00",
   "currency_code": "INR",
   "customer_id_hash": "sha256_hash_64_chars",
+  "client_id": "tenant_fintech_001",
   "merchant_id": "merch_001",
   "merchant_country": "IN",
 
@@ -67,6 +68,7 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
 | `amount_inr` | decimal string | **Yes** | Amount in Indian Rupees |
 | `currency_code` | string | **Yes** | ISO 4217, usually `INR` |
 | `customer_id_hash` | hex string (64 chars) | **Yes** | SHA-256 of customer ID |
+| `client_id` | string (≤ 64 chars) | No | BaaS downstream tenant ID; stored in audit trail for per-client reporting |
 | `merchant_id` | string | **Yes** | Merchant identifier |
 | `merchant_country` | string | **Yes** | ISO 3166-1 alpha-2 |
 | `card_token` | string | Cards | Tokenized card (no raw PAN) |
@@ -106,7 +108,8 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
     "xgboost": 0.041,
     "catboost": 0.035,
     "lstm": 0.051,
-    "autoencoder": 0.029
+    "autoencoder": 0.029,
+    "isoforest": 0.061
   },
   "rules_triggered": [],
   "top_reasons": [
@@ -134,7 +137,7 @@ Score a transaction for fraud risk. Returns decision, risk score, and SHAP expla
 | `decision` | enum | `ALLOW` · `REVIEW` · `BLOCK` |
 | `risk_score` | float 0–1 | Calibrated fraud probability |
 | `risk_score_int` | int 0–1000 | `round(risk_score × 1000)` |
-| `model_scores` | object | Raw L2 model probabilities; `xgboost`/`catboost` are `null` when not loaded |
+| `model_scores` | object | Raw L2 model probabilities; `xgboost`/`catboost`/`isoforest` are `null` when those optional models are not loaded |
 | `rules_triggered` | array | Rules that fired (with reason codes) |
 | `top_reasons` | array | Top-5 TreeSHAP feature contributions |
 | `latency_ms` | float | Server-side processing time |
@@ -237,7 +240,7 @@ X-Request-ID: 550e8400-e29b-41d4-a716-446655440000
 - **PCI-DSS:** Never send raw PAN in `transaction_id`, logs, or any field. Use `card_token` (tokenized). `bin_8` and `pan_last4` only.
 - **Aadhaar Act §29:** `aadhaar_last4` only. Never send full Aadhaar number.
 - **SHAP explanations:** Stored for 3 years (RBI customer dispute window). Retrievable by support teams within 1 business day.
-- **Audit trail:** Every scoring decision logged to `model_decisions` table with full model scores, rules, latency, and record hash for tamper detection.
+- **Audit trail:** Every scoring decision logged to `model_decisions` with all 6 model scores (`lgbm`, `lstm`, `ae`, `xgb`, `catboost`, `isoforest`), `client_id` tenant field, rules, latency, and `record_hash` SHA-256 tamper seal. Run migration `002_add_xgb_catboost_client_id.sql` before deploying v0.6.0+.
 
 See [Compliance](compliance.md) for full regulatory requirements.
 

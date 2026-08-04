@@ -52,9 +52,9 @@ CVV result (`match` / `no_match` / `not_provided`) stored, never the CVV value i
 `confirmed_fraud`) are intentionally mutable for post-decision enrichment. WORM is enforced at the S3
 Object Lock layer (Compliance mode, `ap-south-1`) for long-term archive — not via a DB constraint.
 
-`record_hash` (SHA-256) covers all immutable decision fields: `txn_id`, `customer_id_hash`, `rail`,
+`record_hash` (SHA-256) covers all immutable decision fields: `txn_id`, `customer_id_hash`, `client_id`, `rail`,
 `amount_inr`, `decision`, `risk_score`, `risk_score_int`, `lgbm_score`, `lstm_score`, `ae_score`,
-`model_version`, `rules_triggered`. Computed in `api/routes/transaction.py:_write_audit_record()`.
+`xgb_score`, `catboost_score`, `model_version`, `rules_triggered`. Computed in `api/routes/transaction.py:_write_audit_record()`.
 
 **4. No root processes in production containers.**
 
@@ -95,6 +95,8 @@ dropped — velocity loss is non-critical (counters self-heal on the next succes
 **Customer dispute resolution:** Customer has right to explanation. SHAP explanations stored for 3 years (sufficient for dispute window). Retrievable by support teams within 1 business day.
 
 **Incident reporting:** Fraud exceeding ₹1 lakh must be reported to RBI per defined timelines. Automated SAR (Suspicious Activity Report) flag in `model_decisions.rules_triggered` JSONB column.
+
+**Chargeback / dispute feedback loop:** Confirmed fraud labels flow back via `kafka/chargeback_consumer.py` on the `fraud.chargebacks` Kafka topic. Labels written by the `fraud_labeler` DB role (column-level UPDATE only — WORM policy for other fields preserved). Writes `model_decisions.confirmed_fraud` + `transactions.is_fraud / label_source / label_confirmed_at_utc`. Enables trainer to learn from real outcomes at next weekly retraining cycle.
 
 ### FRMC Quarterly Review
 

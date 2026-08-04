@@ -7,6 +7,19 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.6.0] - 2026-08-04
+
+### Added
+- `client_id` BaaS tenant identifier in `TransactionScoreRequest`, `transactions`, and `model_decisions` tables; enables per-downstream-client audit attribution and SLA reporting
+- `kafka/chargeback_consumer.py` — async Kafka consumer on `fraud.chargebacks` topic; writes confirmed fraud labels (`confirmed_fraud`, `is_fraud`, `label_source`, `label_confirmed_at_utc`) back to audit tables using the `fraud_labeler` role; completes the training feedback loop
+- `infra/postgres/migrations/002_add_xgb_catboost_client_id.sql` — safe `ALTER TABLE IF NOT EXISTS` migration adding `xgb_score`, `catboost_score`, `client_id` columns + partial indexes; idempotent / safe to re-run
+
+### Fixed
+- `xgb_score` and `catboost_score` not persisted to `model_decisions` — audit trail was incomplete; BLOCK decisions driven by XGB/CB disagreement could not be reconstructed from DB
+- `record_hash` tamper digest now includes `client_id`, `xgb_score`, `catboost_score`
+
+---
+
 ## [0.5.0] - 2026-08-04
 
 ### Added
@@ -113,7 +126,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
-[Unreleased]: https://gitlab.com/iserveU/fraud-detection/-/compare/v0.5.0...HEAD
+[Unreleased]: https://gitlab.com/iserveU/fraud-detection/-/compare/v0.6.0...HEAD
+[0.6.0]: https://gitlab.com/iserveU/fraud-detection/-/compare/v0.5.0...v0.6.0
 [0.5.0]: https://gitlab.com/iserveU/fraud-detection/-/compare/v0.4.0...v0.5.0
 [0.4.0]: https://gitlab.com/iserveU/fraud-detection/-/compare/v0.3.0...v0.4.0
 [0.3.0]: https://gitlab.com/iserveU/fraud-detection/-/compare/v0.2.0...v0.3.0
