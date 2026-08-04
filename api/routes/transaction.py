@@ -155,6 +155,7 @@ async def score_transaction(
         agent_id=req.agent_id,
         client_id=req.client_id,
         trace_id=getattr(request.state, "trace_id", None),
+        vpa_receiver_hash=req.vpa_receiver_hash,
     )
     try:
         async with asyncio.timeout(0.050):
@@ -329,6 +330,7 @@ async def _store_audit_and_shap(
     agent_id: str | None = None,
     client_id: str | None = None,
     trace_id: str | None = None,
+    vpa_receiver_hash: str | None = None,
 ) -> None:
     """
     Store audit record + SHAP explanations + wire velocity counters.
@@ -377,3 +379,14 @@ async def _store_audit_and_shap(
             await increment_user(redis, customer_id_hash, amount_inr)
         except Exception:
             pass  # velocity loss is non-critical; audit record already written above
+
+        # Write latest fraud score per merchant for TAPS enrichment (Direction 2)
+        if vpa_receiver_hash:
+            try:
+                await redis.set(
+                    f"fraud:merchant:{vpa_receiver_hash}:latest_score",
+                    str(result.get("risk_score", 0.0)),
+                    ex=86400,  # 24h TTL
+                )
+            except Exception:
+                pass
