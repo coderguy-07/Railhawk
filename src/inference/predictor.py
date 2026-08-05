@@ -19,6 +19,7 @@ import structlog
 from fraud_detection.src.inference.decision_engine import probability_to_decision
 from fraud_detection.src.inference.protocols import AnomalyScorer, GBMPredictor, SequencePredictor
 from fraud_detection.src.models.ensemble import MetaLearner
+from fraud_detection.src.models.fraud_ring_gnn import FraudRingDetector
 from fraud_detection.src.models.isolation_forest import IsolationForestScorer
 from fraud_detection.src.models.rules_engine import HARD_BLOCK, SOFT_BLOCK, RulesEngine
 
@@ -40,6 +41,7 @@ class ModelRegistry:
         self.isoforest: Optional[IsolationForestScorer] = None  # optional; falls back to ae_score
         self.meta: Optional[MetaLearner] = None
         self.rules: Optional[RulesEngine] = None
+        self.gnn: Optional[FraudRingDetector] = None  # post-decision ring detector; None = disabled
         self.model_version: str = "unknown"
         self.challenger: Optional[ModelRegistry] = None  # shadow challenger; None = champion-only
 

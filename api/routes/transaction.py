@@ -27,6 +27,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 from fraud_detection.src.data.schema import TransactionScoreRequest, TransactionScoreResponse
 from fraud_detection.src.features.engineering import build_features_online
+from fraud_detection.src.models.fraud_ring_gnn import FraudRingDetector
 from fraud_detection.src.features.velocity import (
     increment_agent,
     increment_card,
@@ -154,6 +155,17 @@ async def score_transaction(
     result["rail"] = req.rail
     result["transaction_id"] = req.transaction_id
     result["confidence"] = confidence
+
+    # ── 5b. GNN fraud-ring detection — async post-decision, BLOCK only ────────
+    if result.get("decision") == "BLOCK" and registry.gnn is not None:
+        asyncio.ensure_future(_run_gnn_post_decision(
+            gnn=registry.gnn,
+            customer_id_hash=req.customer_id_hash,
+            agent_id=req.agent_id,
+            device_id_hash=req.device_id_hash,
+            card_token=req.card_token,
+            txn_id=req.transaction_id,
+        ))
 
     # ── 6. Audit trail — bounded await then background fallback ──────────────
     req_data = {
@@ -422,3 +434,32 @@ async def _store_audit_and_shap(
             )
         except Exception:
             pass
+
+
+async def _run_gnn_post_decision(
+    gnn: FraudRingDetector,
+    customer_id_hash: str,
+    agent_id: str | None,
+    device_id_hash: str | None,
+    card_token: str | None,
+    txn_id: str,
+) -> None:
+    """Fire-and-forget GNN fraud-ring check. BLOCK decisions only. Never blocks response."""
+    try:
+        result = await gnn.detect_ring(
+            customer_id_hash=customer_id_hash,
+            agent_id=agent_id,
+            device_id_hash=device_id_hash,
+            card_token=card_token,
+            txn_id=txn_id,
+        )
+        if result.is_fraud_ring:
+            log.warning(
+                "fraud_ring_confirmed",
+                txn_id=txn_id,
+                ring_score=round(result.ring_score, 3),
+                ring_size=result.ring_size,
+                linked_count=len(result.linked_entity_ids),
+            )
+    except Exception as exc:
+        log.warning("gnn_post_decision_failed", txn_id=txn_id, error=str(exc))

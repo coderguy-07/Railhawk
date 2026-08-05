@@ -27,7 +27,7 @@ from redis.asyncio import ConnectionPool, Redis
 
 import yaml
 
-from fraud_detection.api.routes import health, transaction
+from fraud_detection.api.routes import admin, health, transaction
 from fraud_detection.src.features.enrichment import MaxMindClient
 from fraud_detection.src.inference.decision_engine import reload_thresholds
 from fraud_detection.src.features.store import FeatureStore
@@ -35,6 +35,7 @@ from fraud_detection.src.inference.predictor import ModelRegistry
 from fraud_detection.src.models.autoencoder import AutoencoderScorer
 from fraud_detection.src.models.catboost_model import CatBoostFraudModel
 from fraud_detection.src.models.ensemble import MetaLearner
+from fraud_detection.src.models.fraud_ring_gnn import FraudRingDetector
 from fraud_detection.src.models.isolation_forest import IsolationForestScorer
 from fraud_detection.src.models.lightgbm_model import LightGBMFraudModel
 from fraud_detection.src.models.lstm_model import LSTMONNXPredictor
@@ -191,6 +192,12 @@ async def lifespan(app: FastAPI):
             reg.meta = MetaLearner.load(meta_path)
             log.info("meta_learner_loaded", artifact_dir=str(artifact_dir))
 
+        gnn_path = artifact_dir / "fraud_ring_gnn.pt"
+        gnn = FraudRingDetector(model_path=str(gnn_path) if gnn_path.exists() else None)
+        gnn.load()
+        reg.gnn = gnn
+        log.info("gnn_wired", model_path=str(gnn_path), loaded=gnn._loaded)
+
     def _load_models() -> None:
         _populate_registry(registry, ARTIFACT_DIR)
         if CHALLENGER_ARTIFACT_DIR is not None:
@@ -334,6 +341,7 @@ async def timeout_middleware(request: Request, call_next) -> Response:
 # ── Routes ────────────────────────────────────────────────────────────────────
 app.include_router(transaction.router, prefix="/v1")
 app.include_router(health.router)
+app.include_router(admin.router)
 
 metrics_app = make_asgi_app()
 app.mount("/metrics", metrics_app)

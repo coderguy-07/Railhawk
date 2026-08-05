@@ -289,73 +289,190 @@ async def build_features_online(
     return all_features
 
 
+# ── Velocity zero-fill keys (mirrors query_card/user/agent_velocity output) ────
+
+_VELOCITY_ZERO: dict[str, float] = {
+    **{f"card_txn_count_{w}": 0.0 for w in (
+        "30s", "1m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "24h", "48h", "7d", "30d"
+    )},
+    **{f"card_amount_sum_{w}": 0.0 for w in ("1h", "24h")},
+    **{f"card_amount_max_{w}": 0.0 for w in ("1h", "24h")},
+    **{f"card_amount_std_{w}": 0.0 for w in ("1h", "24h")},
+    **{f"card_unique_merchants_{w}": 0.0 for w in ("1h", "4h", "24h", "48h", "7d", "30d")},
+    **{f"user_txn_count_{w}": 0.0 for w in ("1h", "4h", "24h", "48h", "7d")},
+    **{f"user_amount_sum_{w}": 0.0 for w in ("1h", "24h")},
+    **{f"user_amount_max_{w}": 0.0 for w in ("1h", "24h")},
+    **{f"agent_txn_count_{w}": 0.0 for w in ("30m", "1h", "4h", "24h")},
+    **{f"agent_unique_customers_{w}": 0.0 for w in ("1h", "4h", "24h")},
+}
+
+
 # ── Offline batch feature extraction (for training) ───────────────────────────
 
 def build_features_offline(row: dict[str, Any]) -> dict[str, float]:
     """
     Extract features from a Polars row dict for training.
-    Used in trainer.py when iterating over cleaned DataFrame.
-    No Redis calls — features come from pre-materialised Parquet snapshots.
+
+    Calls the same compute_* sub-modules as build_features_online() so that
+    feature names and computation logic are identical.  Tier-2 profile features
+    (behavioral, geo home/history, network, agent) default to 0.0 because Redis
+    is unavailable at training time — same as inference fail-open behaviour.
     """
-    features: dict[str, float] = {}
+    all_features: dict[str, float] = {}
 
-    # Amount
-    features["amount_inr"] = float(row.get("amount_inr") or 0.0)
-    features["amount_log"] = math.log1p(features["amount_inr"])
+    # Parse timestamp once; reused across layers
+    ts_val = row.get("timestamp_utc")
+    try:
+        ts = datetime.fromisoformat(str(ts_val)) if ts_val else datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        ts = datetime.now(timezone.utc)
+    now_epoch = ts.timestamp()
 
-    # Time features
-    ts_str = row.get("timestamp_utc")
-    if ts_str:
+    # ── Layer 1: base — identical code path as online ─────────────────────────
+    try:
+        req = TransactionScoreRequest.model_validate({
+            "transaction_id": row.get("transaction_id", "offline"),
+            "timestamp_utc": ts,
+            "rail": row.get("rail", "upi"),
+            "channel": row.get("channel", "upi_push"),
+            "amount_inr": row.get("amount_inr", "0.01"),
+            "customer_id_hash": row.get("customer_id_hash") or ("0" * 64),
+            "merchant_country": row.get("merchant_country", "IN"),
+            "mcc_code": row.get("mcc_code"),
+            "cvv_result": row.get("cvv_result"),
+            "three_ds_result": row.get("three_ds_result"),
+            "card_type": row.get("card_type"),
+            "is_prepaid": row.get("is_prepaid"),
+            "card_token": row.get("card_token"),
+            "vpa_sender_hash": row.get("vpa_sender_hash"),
+            "vpa_receiver_hash": row.get("vpa_receiver_hash"),
+            "upi_app": row.get("upi_app"),
+            "consent_timestamp_utc": row.get("consent_timestamp_utc"),
+            "biometric_quality_score": row.get("biometric_quality_score"),
+            "biometric_attempt_count": row.get("biometric_attempt_count"),
+            "session_duration_seconds": row.get("session_duration_seconds"),
+            "beneficiary_account_hash": row.get("beneficiary_account_hash"),
+            "beneficiary_bank_ifsc": row.get("beneficiary_bank_ifsc"),
+            "beneficiary_is_new": row.get("beneficiary_is_new"),
+            "merchant_id": row.get("merchant_id"),
+            "agent_id": row.get("agent_id"),
+            "device_id_hash": row.get("device_id_hash"),
+            "txn_lat": row.get("txn_lat"),
+            "txn_lon": row.get("txn_lon"),
+            "aadhaar_last4": row.get("aadhaar_last4"),
+            "bin_8": row.get("bin_8"),
+        })
+        all_features.update(compute_base_features(req))
+    except Exception:
+        # Minimal fallback so a single bad row doesn't abort the training batch
+        amount = float(row.get("amount_inr") or 0.0)
+        all_features["amount_inr"] = amount
+        all_features["amount_log"] = math.log1p(amount)
         try:
-            ts = datetime.fromisoformat(str(ts_str))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            features.update(_compute_time_features(ts))
-        except (ValueError, TypeError):
-            features.update({
-                "hour_of_day": 12.0, "day_of_week": 0.0,
-                "is_weekend": 0.0, "is_odd_hours": 0.0,
-                "is_month_end": 0.0, "is_salary_day": 0.0,
+            all_features.update(_compute_time_features(ts))
+        except Exception:
+            all_features.update({
+                "hour_of_day": 12.0, "day_of_week": 0.0, "is_weekend": 0.0,
+                "is_odd_hours": 0.0, "is_month_end": 0.0, "is_salary_day": 0.0,
             })
+        all_features.update(_compute_amount_patterns(amount))
+        all_features.update({
+            "rail_encoded": -1.0, "channel_encoded": -1.0,
+            "is_cross_border": 0.0, "mcc_risk_tier": 0.0,
+            "cvv_result_encoded": 1.0, "cvv_mismatch_flag": 0.0,
+            "three_ds_encoded": 1.0, "three_ds_absent": 1.0,
+            "card_type_encoded": -1.0, "is_prepaid": 0.0,
+        })
 
-    features.update(_compute_amount_patterns(features["amount_inr"]))
+    # ── Layer 2: velocity — zero-fill (no Redis at training time) ────────────
+    all_features.update(_VELOCITY_ZERO)
 
-    # Rail/channel
-    rail_map = {"upi": 0, "aeps": 1, "dmt": 2, "cards": 3, "loans": 4, "utility": 5}
-    features["rail_encoded"] = float(rail_map.get(str(row.get("rail") or ""), -1))
-    features["is_cross_border"] = 0.0 if row.get("merchant_country", "IN") == "IN" else 1.0
+    # ── Layer 3: behavioral — no Tier-2 profiles offline ─────────────────────
+    all_features.update(
+        compute_behavioral_features({}, float(row.get("amount_inr") or 0.0), ts)
+    )
 
-    # AEPS-specific
-    features["biometric_quality_score"] = float(row.get("biometric_quality_score") or 0.0)
-    features["biometric_attempt_count"] = float(row.get("biometric_attempt_count") or 1.0)
-    features["session_duration_seconds"] = float(row.get("session_duration_seconds") or 0.0)
-    features["aeps_ghost_txn_flag"] = 1.0 if (
-        features["session_duration_seconds"] < 10.0
-        and features["biometric_quality_score"] == 100.0
-        and features["biometric_attempt_count"] == 1.0
-    ) else 0.0
+    # ── Layer 4: geolocation ──────────────────────────────────────────────────
+    all_features.update(compute_geo_features(
+        txn_lat=row.get("txn_lat"),
+        txn_lon=row.get("txn_lon"),
+        home_lat=None,
+        home_lon=None,
+        last_txn_lat=None,
+        last_txn_lon=None,
+        last_txn_ts_epoch=None,
+        current_ts_epoch=now_epoch,
+        merchant_country=row.get("merchant_country", "IN"),
+        agent_district=row.get("agent_district"),
+        customer_district=None,
+    ))
 
-    # DMT-specific
-    features["dmt_structuring_flag"] = 1.0 if (
-        97_000 <= features["amount_inr"] <= 99_999 and str(row.get("rail")) == "dmt"
-    ) else 0.0
+    # ── Layer 5: network — no Tier-2 profiles offline ─────────────────────────
+    all_features.update(compute_network_features(None, None))
 
-    # Beneficiary
-    features["beneficiary_is_new"] = float(bool(row.get("beneficiary_is_new")))
+    # ── Layer 6: rail-specific ────────────────────────────────────────────────
+    rail = str(row.get("rail") or "")
+    if rail == "upi":
+        consent_ts: Optional[datetime] = None
+        raw_consent = row.get("consent_timestamp_utc")
+        if raw_consent:
+            try:
+                consent_ts = datetime.fromisoformat(str(raw_consent))
+            except (ValueError, TypeError):
+                pass
+        all_features.update(compute_upi_features(
+            channel=row.get("channel", "upi_push"),
+            upi_app=row.get("upi_app"),
+            vpa_receiver_hash=row.get("vpa_receiver_hash"),
+            consent_timestamp_utc=consent_ts,
+            txn_timestamp_utc=ts,
+            vpa_receiver_profile=None,
+        ))
+    elif rail == "aeps":
+        agent_vel = {k: v for k, v in all_features.items() if k.startswith("agent_txn")}
+        all_features.update(compute_aeps_features(
+            biometric_quality_score=row.get("biometric_quality_score"),
+            biometric_attempt_count=row.get("biometric_attempt_count"),
+            session_duration_seconds=row.get("session_duration_seconds"),
+            uidai_response_code=None,
+            agent_profile=None,
+            agent_velocity_features=agent_vel,
+        ))
+    elif rail == "dmt":
+        all_features.update(compute_dmt_features(
+            amount_inr=float(row.get("amount_inr") or 0.0),
+            beneficiary_is_new=row.get("beneficiary_is_new"),
+            beneficiary_bank_ifsc=row.get("beneficiary_bank_ifsc"),
+            beneficiary_state=row.get("beneficiary_state"),
+            sender_state=None,
+            bene_profile=None,
+        ))
 
-    # CVV
-    cvv_map = {"match": 0, "no_match": 2, "not_provided": 1}
-    features["cvv_mismatch_flag"] = 1.0 if row.get("cvv_result") == "no_match" else 0.0
-    features["three_ds_absent"] = 1.0 if row.get("three_ds_result") in ("not_attempted", None) else 0.0
+    # ── Layer 7: entity features — no Tier-2 profiles offline ────────────────
+    all_features.update(compute_agent_risk_features(
+        agent_id=row.get("agent_id"),
+        agent_district=row.get("agent_district"),
+        customer_district=None,
+        agent_profile=None,
+        agent_velocity={k: v for k, v in all_features.items() if "agent_" in k},
+    ))
+    all_features.update(compute_device_features(
+        device_firmware_version=row.get("device_firmware_version"),
+        device_profile=None,
+    ))
+    all_features.update(compute_beneficiary_behavioral_features({}))
 
-    # TAPS pattern signals (pre-joined from pattern_results; 0.0 if absent)
-    features["taps_velocity_spike"]   = float(row.get("taps_velocity_spike") or 0.0)
-    features["taps_concentration"]    = float(row.get("taps_concentration") or 0.0)
-    features["taps_rapid_succession"] = float(row.get("taps_rapid_succession") or 0.0)
-    features["taps_high_error_rate"]  = float(row.get("taps_high_error_rate") or 0.0)
-    features["taps_cross_merchant"]   = float(row.get("taps_cross_merchant") or 0.0)
+    # ── Layer 9: cross-rail + TAPS (pre-joined in training data if available) ─
+    all_features["cross_rail_risk_level"] = float(row.get("cross_rail_risk_level") or 0.0)
+    all_features["taps_velocity_spike"]   = float(row.get("taps_velocity_spike") or 0.0)
+    all_features["taps_concentration"]    = float(row.get("taps_concentration") or 0.0)
+    all_features["taps_rapid_succession"] = float(row.get("taps_rapid_succession") or 0.0)
+    all_features["taps_high_error_rate"]  = float(row.get("taps_high_error_rate") or 0.0)
+    all_features["taps_cross_merchant"]   = float(row.get("taps_cross_merchant") or 0.0)
 
-    return features
+    return all_features
 
 
 # ── Utility ───────────────────────────────────────────────────────────────────
