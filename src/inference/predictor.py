@@ -7,6 +7,8 @@ ThreadPoolExecutor for CPU-bound model calls (GIL released by NumPy/ONNX).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
@@ -23,6 +25,7 @@ from fraud_detection.src.models.rules_engine import HARD_BLOCK, SOFT_BLOCK, Rule
 log = structlog.get_logger(__name__)
 
 _CPU_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fraud_model")
+_CHALLENGER_TRAFFIC_PCT = int(os.getenv("CHALLENGER_TRAFFIC_PCT", "10"))
 
 
 class ModelRegistry:
@@ -38,6 +41,7 @@ class ModelRegistry:
         self.meta: Optional[MetaLearner] = None
         self.rules: Optional[RulesEngine] = None
         self.model_version: str = "unknown"
+        self.challenger: Optional[ModelRegistry] = None  # shadow challenger; None = champion-only
 
     def is_ready(self) -> bool:
         return all([
@@ -57,6 +61,7 @@ async def score(
     rules_soft_count: float,
     registry: ModelRegistry,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    txn_id: str = "",
 ) -> dict[str, Any]:
     """
     Full 3-layer scoring pipeline.
@@ -155,7 +160,7 @@ async def score(
         latency_ms=round(latency_ms, 2),
     )
 
-    return {
+    result = {
         "decision": decision,
         "risk_score": round(prob, 6),
         "risk_score_int": risk_int,
@@ -172,6 +177,51 @@ async def score(
         "model_version": registry.model_version,
         "confidence": "HIGH",
     }
+
+    # Champion/challenger shadow routing — deterministic hash split, log-only (no effect on response)
+    if registry.challenger is not None and registry.challenger.is_ready():
+        bucket = int(hashlib.md5(txn_id.encode() or b"x").hexdigest(), 16) % 100
+        if bucket < _CHALLENGER_TRAFFIC_PCT:
+            asyncio.ensure_future(
+                _score_challenger(features, sequence, rail, blocklist_hits,
+                                  rules_soft_count, registry.challenger, loop, txn_id)
+            )
+
+    return result
+
+
+# ── Challenger shadow scoring (fire-and-forget, log only) ────────────────────
+
+async def _score_challenger(
+    features: dict[str, float],
+    sequence: Optional[np.ndarray],
+    rail: str,
+    blocklist_hits: dict[str, bool],
+    rules_soft_count: float,
+    challenger: ModelRegistry,
+    loop: Optional[asyncio.AbstractEventLoop],
+    txn_id: str,
+) -> None:
+    try:
+        result = await score(
+            features=features,
+            sequence=sequence,
+            rail=rail,
+            blocklist_hits=blocklist_hits,
+            rules_soft_count=rules_soft_count,
+            registry=challenger,
+            loop=loop,
+            txn_id="",  # no recursive challenger dispatch
+        )
+        log.info(
+            "challenger_scored",
+            txn_id=txn_id,
+            challenger_decision=result["decision"],
+            challenger_risk_score=result["risk_score"],
+            challenger_version=challenger.model_version,
+        )
+    except Exception as exc:
+        log.warning("challenger_score_failed", txn_id=txn_id, error=str(exc))
 
 
 # ── CPU-bound model wrappers (run in ThreadPoolExecutor) ─────────────────────

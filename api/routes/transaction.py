@@ -148,6 +148,7 @@ async def score_transaction(
         blocklist_hits=blocklist_hits,
         rules_soft_count=rules_soft_count,
         registry=registry,
+        txn_id=req.transaction_id,
     )
 
     result["rail"] = req.rail

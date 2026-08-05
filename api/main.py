@@ -44,6 +44,9 @@ from fraud_detection.src.models.xgboost_model import XGBoostFraudModel
 log = structlog.get_logger(__name__)
 
 ARTIFACT_DIR = Path(os.getenv("ARTIFACT_DIR", "fraud_detection/mlruns/artifacts"))
+CHALLENGER_ARTIFACT_DIR: Path | None = (
+    Path(os.getenv("CHALLENGER_ARTIFACT_DIR")) if os.getenv("CHALLENGER_ARTIFACT_DIR") else None
+)
 RULES_PATH = Path(os.getenv("RULES_PATH", "fraud_detection/configs/fraud_rules.yaml"))
 MONITORING_CONFIG_PATH = Path(os.getenv(
     "MONITORING_CONFIG_PATH", "fraud_detection/configs/monitoring_config.yaml"
@@ -130,63 +133,76 @@ async def lifespan(app: FastAPI):
     # Load ML models in thread pool (non-blocking event loop)
     loop = asyncio.get_running_loop()
 
-    def _load_models() -> None:
+    def _populate_registry(reg: ModelRegistry, artifact_dir: Path) -> None:
         import numpy as np
 
-        lgbm_path = ARTIFACT_DIR / "lightgbm_unified.txt"
-        xgb_path = ARTIFACT_DIR / "xgboost_unified.json"
-        cb_path = ARTIFACT_DIR / "catboost_unified.cbm"
-        lstm_path = ARTIFACT_DIR / "lstm.onnx"
-        ae_path = ARTIFACT_DIR / "autoencoder.pt"
-        iso_path = ARTIFACT_DIR / "isolation_forest.onnx"
-        meta_path = ARTIFACT_DIR / "meta_learner.json"
+        lgbm_path = artifact_dir / "lightgbm_unified.txt"
+        xgb_path = artifact_dir / "xgboost_unified.json"
+        cb_path = artifact_dir / "catboost_unified.cbm"
+        lstm_path = artifact_dir / "lstm.onnx"
+        ae_path = artifact_dir / "autoencoder.pt"
+        iso_path = artifact_dir / "isolation_forest.onnx"
+        meta_path = artifact_dir / "meta_learner.json"
 
         if lgbm_path.exists():
-            registry.lgbm = LightGBMFraudModel.load(lgbm_path)
+            reg.lgbm = LightGBMFraudModel.load(lgbm_path)
             try:
-                registry.lgbm.predict_single({f: 0.0 for f in registry.lgbm.feature_names})
+                reg.lgbm.predict_single({f: 0.0 for f in reg.lgbm.feature_names})
             except Exception:
                 pass
-            log.info("lgbm_loaded")
+            log.info("lgbm_loaded", artifact_dir=str(artifact_dir))
         if xgb_path.exists():
-            registry.xgb = XGBoostFraudModel.load(xgb_path)
+            reg.xgb = XGBoostFraudModel.load(xgb_path)
             try:
-                registry.xgb.predict_single({f: 0.0 for f in registry.xgb.feature_names})
+                reg.xgb.predict_single({f: 0.0 for f in reg.xgb.feature_names})
             except Exception:
                 pass
-            log.info("xgb_loaded")
+            log.info("xgb_loaded", artifact_dir=str(artifact_dir))
         if cb_path.exists():
-            registry.catboost = CatBoostFraudModel.load(cb_path)
+            reg.catboost = CatBoostFraudModel.load(cb_path)
             try:
-                registry.catboost.predict_single({f: 0.0 for f in registry.catboost.feature_names})
+                reg.catboost.predict_single({f: 0.0 for f in reg.catboost.feature_names})
             except Exception:
                 pass
-            log.info("catboost_loaded")
+            log.info("catboost_loaded", artifact_dir=str(artifact_dir))
         if lstm_path.exists():
-            registry.lstm = LSTMONNXPredictor.load(lstm_path)
+            reg.lstm = LSTMONNXPredictor.load(lstm_path)
             try:
                 from fraud_detection.src.models.lstm_model import SEQ_LEN, N_FEATURES
-                registry.lstm.predict(np.zeros((SEQ_LEN, N_FEATURES), dtype=np.float32))
+                reg.lstm.predict(np.zeros((SEQ_LEN, N_FEATURES), dtype=np.float32))
             except Exception:
                 pass
-            log.info("lstm_loaded")
+            log.info("lstm_loaded", artifact_dir=str(artifact_dir))
         if ae_path.exists():
-            registry.autoencoder = AutoencoderScorer.load(ae_path)
+            reg.autoencoder = AutoencoderScorer.load(ae_path)
             try:
-                registry.autoencoder.predict({f: 0.0 for f in registry.autoencoder.feature_names})
+                reg.autoencoder.predict({f: 0.0 for f in reg.autoencoder.feature_names})
             except Exception:
                 pass
-            log.info("autoencoder_loaded")
+            log.info("autoencoder_loaded", artifact_dir=str(artifact_dir))
         if iso_path.exists():
-            registry.isoforest = IsolationForestScorer.load(iso_path)
+            reg.isoforest = IsolationForestScorer.load(iso_path)
             try:
-                registry.isoforest.predict({f: 0.0 for f in registry.isoforest.feature_names})
+                reg.isoforest.predict({f: 0.0 for f in reg.isoforest.feature_names})
             except Exception:
                 pass
-            log.info("isoforest_loaded")
+            log.info("isoforest_loaded", artifact_dir=str(artifact_dir))
         if meta_path.exists():
-            registry.meta = MetaLearner.load(meta_path)
-            log.info("meta_learner_loaded")
+            reg.meta = MetaLearner.load(meta_path)
+            log.info("meta_learner_loaded", artifact_dir=str(artifact_dir))
+
+    def _load_models() -> None:
+        _populate_registry(registry, ARTIFACT_DIR)
+        if CHALLENGER_ARTIFACT_DIR is not None:
+            challenger = ModelRegistry()
+            challenger.model_version = os.getenv("CHALLENGER_MODEL_VERSION", "challenger")
+            challenger.rules = registry.rules  # share same rules engine
+            _populate_registry(challenger, CHALLENGER_ARTIFACT_DIR)
+            if challenger.is_ready():
+                registry.challenger = challenger
+                log.info("challenger_registry_loaded", artifact_dir=str(CHALLENGER_ARTIFACT_DIR))
+            else:
+                log.warning("challenger_registry_not_ready", artifact_dir=str(CHALLENGER_ARTIFACT_DIR))
 
     await loop.run_in_executor(None, _load_models)
     state.registry = registry
