@@ -19,6 +19,13 @@ services:
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-1000}
       MAXMIND_ACCOUNT_ID: ${MAXMIND_ACCOUNT_ID:-}
       MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
+      TAPS_SOURCE: ${TAPS_SOURCE:-redis}
+      TAPS_PATTERN_FILE: ${TAPS_PATTERN_FILE:-~/kg-data/patterns/pattern_results.json}
+      TAPS_FILE_RELOAD_SECS: ${TAPS_FILE_RELOAD_SECS:-300}
+      RETRAIN_FLAG_PATH: ${RETRAIN_FLAG_PATH:-~/kg-data/retrain_requested.flag}
+      CHALLENGER_ARTIFACT_DIR: ${CHALLENGER_ARTIFACT_DIR:-}
+      CHALLENGER_MODEL_VERSION: ${CHALLENGER_MODEL_VERSION:-}
+      CHALLENGER_TRAFFIC_PCT: ${CHALLENGER_TRAFFIC_PCT:-10}
     volumes:
       - ./artifacts:/app/artifacts:ro
     depends_on:
