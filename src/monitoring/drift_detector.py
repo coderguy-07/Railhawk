@@ -15,6 +15,8 @@ Check schedule:
 """
 from __future__ import annotations
 
+import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -154,6 +156,20 @@ def check_score_drift(
     )
 
 
+RETRAIN_PSI_THRESHOLD = 0.25
+
+
+def trigger_retrain(reason: str) -> None:
+    """Write sentinel file; cron/systemd watches path and runs fraud-train."""
+    flag_path = os.path.expanduser(
+        os.getenv("RETRAIN_FLAG_PATH", "~/kg-data/retrain_requested.flag")
+    )
+    os.makedirs(os.path.dirname(flag_path), exist_ok=True)
+    with open(flag_path, "w") as f:
+        f.write(f"{int(time.time())}\t{reason}\n")
+    log.warning("retrain_triggered", reason=reason, flag_path=flag_path)
+
+
 def full_drift_report(
     reference_df: pl.DataFrame,
     current_df: pl.DataFrame,
@@ -170,4 +186,12 @@ def full_drift_report(
 
     alerts = [r for r in reports if r.alert]
     log.info("drift_report_complete", total=len(reports), alerts=len(alerts))
+
+    critical = [r for r in alerts if r.psi >= RETRAIN_PSI_THRESHOLD]
+    if critical:
+        worst = max(critical, key=lambda r: r.psi)
+        trigger_retrain(
+            f"psi={worst.psi:.4f} feature={worst.feature_name} tier={worst.tier}"
+        )
+
     return reports

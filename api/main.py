@@ -131,6 +131,8 @@ async def lifespan(app: FastAPI):
     loop = asyncio.get_running_loop()
 
     def _load_models() -> None:
+        import numpy as np
+
         lgbm_path = ARTIFACT_DIR / "lightgbm_unified.txt"
         xgb_path = ARTIFACT_DIR / "xgboost_unified.json"
         cb_path = ARTIFACT_DIR / "catboost_unified.cbm"
@@ -141,21 +143,46 @@ async def lifespan(app: FastAPI):
 
         if lgbm_path.exists():
             registry.lgbm = LightGBMFraudModel.load(lgbm_path)
+            try:
+                registry.lgbm.predict_single({f: 0.0 for f in registry.lgbm.feature_names})
+            except Exception:
+                pass
             log.info("lgbm_loaded")
         if xgb_path.exists():
             registry.xgb = XGBoostFraudModel.load(xgb_path)
+            try:
+                registry.xgb.predict_single({f: 0.0 for f in registry.xgb.feature_names})
+            except Exception:
+                pass
             log.info("xgb_loaded")
         if cb_path.exists():
             registry.catboost = CatBoostFraudModel.load(cb_path)
+            try:
+                registry.catboost.predict_single({f: 0.0 for f in registry.catboost.feature_names})
+            except Exception:
+                pass
             log.info("catboost_loaded")
         if lstm_path.exists():
             registry.lstm = LSTMONNXPredictor.load(lstm_path)
+            try:
+                from fraud_detection.src.models.lstm_model import SEQ_LEN, N_FEATURES
+                registry.lstm.predict(np.zeros((SEQ_LEN, N_FEATURES), dtype=np.float32))
+            except Exception:
+                pass
             log.info("lstm_loaded")
         if ae_path.exists():
             registry.autoencoder = AutoencoderScorer.load(ae_path)
+            try:
+                registry.autoencoder.predict({f: 0.0 for f in registry.autoencoder.feature_names})
+            except Exception:
+                pass
             log.info("autoencoder_loaded")
         if iso_path.exists():
             registry.isoforest = IsolationForestScorer.load(iso_path)
+            try:
+                registry.isoforest.predict({f: 0.0 for f in registry.isoforest.feature_names})
+            except Exception:
+                pass
             log.info("isoforest_loaded")
         if meta_path.exists():
             registry.meta = MetaLearner.load(meta_path)
