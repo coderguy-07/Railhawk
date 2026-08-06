@@ -377,6 +377,12 @@ def train(
             meta.save(meta_path)
             mlflow.log_artifact(str(meta_path))
 
+            # Save test-set calibrated scores as drift reference baseline
+            ref_scores_path = artifact_dir / "reference_scores.npy"
+            np.save(str(ref_scores_path), test_preds)
+            mlflow.log_artifact(str(ref_scores_path))
+            log.info("reference_scores_saved", n=len(test_preds))
+
             mlflow.set_tag("staging_ready", "true")
             log.info("artifacts_saved", artifact_dir=str(artifact_dir))
         else:
