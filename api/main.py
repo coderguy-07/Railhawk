@@ -29,6 +29,8 @@ import yaml
 
 from fraud_detection.api.routes import admin, health, transaction
 from fraud_detection.src.features.enrichment import MaxMindClient
+from fraud_detection.src.models.agent_risk_model import AgentRiskModel
+from fraud_detection.src.models.dmt_mule_detector import MuleDetector
 from fraud_detection.src.inference.decision_engine import reload_thresholds
 from fraud_detection.src.features.store import FeatureStore
 from fraud_detection.src.inference.predictor import ModelRegistry
@@ -197,6 +199,22 @@ async def lifespan(app: FastAPI):
         gnn.load()
         reg.gnn = gnn
         log.info("gnn_wired", model_path=str(gnn_path), loaded=gnn._loaded)
+
+        agent_risk_path = artifact_dir / "agent_risk_model.txt"
+        if agent_risk_path.exists():
+            try:
+                reg.agent_risk = AgentRiskModel.load(agent_risk_path)
+                log.info("agent_risk_model_loaded", path=str(agent_risk_path))
+            except Exception as exc:
+                log.warning("agent_risk_model_load_failed", path=str(agent_risk_path), error=str(exc))
+
+        mule_path = artifact_dir / "dmt_mule_detector.txt"
+        if mule_path.exists():
+            try:
+                reg.mule_detector = MuleDetector.load(mule_path)
+                log.info("mule_detector_loaded", path=str(mule_path))
+            except Exception as exc:
+                log.warning("mule_detector_load_failed", path=str(mule_path), error=str(exc))
 
     def _load_models() -> None:
         _populate_registry(registry, ARTIFACT_DIR)

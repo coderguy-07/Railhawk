@@ -18,6 +18,8 @@ import structlog
 
 from fraud_detection.src.inference.decision_engine import probability_to_decision
 from fraud_detection.src.inference.protocols import AnomalyScorer, GBMPredictor, SequencePredictor
+from fraud_detection.src.models.agent_risk_model import AgentRiskModel
+from fraud_detection.src.models.dmt_mule_detector import MuleDetector
 from fraud_detection.src.models.ensemble import MetaLearner
 from fraud_detection.src.models.fraud_ring_gnn import FraudRingDetector
 from fraud_detection.src.models.isolation_forest import IsolationForestScorer
@@ -42,6 +44,8 @@ class ModelRegistry:
         self.meta: Optional[MetaLearner] = None
         self.rules: Optional[RulesEngine] = None
         self.gnn: Optional[FraudRingDetector] = None  # post-decision ring detector; None = disabled
+        self.agent_risk: Optional[AgentRiskModel] = None   # BC agent risk; None = disabled
+        self.mule_detector: Optional[MuleDetector] = None  # DMT mule detector; None = disabled
         self.model_version: str = "unknown"
         self.challenger: Optional[ModelRegistry] = None  # shadow challenger; None = champion-only
 
@@ -146,6 +150,30 @@ async def score(
     if rule_action == SOFT_BLOCK and decision == "ALLOW":
         decision = "REVIEW"
 
+    # ── Specialist models (observational — do not affect ensemble weights) ──────
+    agent_risk_score: Optional[float] = None
+    if registry.agent_risk is not None:
+        try:
+            agent_risk_score = round(registry.agent_risk.predict(features), 4)
+        except Exception:
+            pass
+
+    mule_probability: Optional[float] = None
+    if registry.mule_detector is not None and rail == "dmt":
+        try:
+            signal = registry.mule_detector.detect(features)
+            mule_probability = round(signal.mule_probability, 4)
+            if signal.risk_tier == "HIGH":
+                log.warning(
+                    "mule_signal_high",
+                    mule_probability=mule_probability,
+                    cascading_depth=signal.cascading_depth,
+                    alert_reasons=signal.alert_reasons,
+                    txn_id=txn_id,
+                )
+        except Exception:
+            pass
+
     # ── SHAP explanations (TreeSHAP, ~2ms) ───────────────────────────────────
     top_reasons = []
     try:
@@ -160,6 +188,8 @@ async def score(
         decision=decision,
         risk_score=round(prob, 4),
         latency_ms=round(latency_ms, 2),
+        agent_risk_score=agent_risk_score,
+        mule_probability=mule_probability,
     )
 
     result = {
@@ -172,6 +202,8 @@ async def score(
             "catboost": round(catboost_score, 4) if registry.catboost is not None else None,
             "lstm": round(lstm_score, 4),
             "autoencoder": round(ae_score, 4),
+            "agent_risk": agent_risk_score,
+            "mule_probability": mule_probability,
         },
         "rules_triggered": triggered_rules,
         "top_reasons": top_reasons,
