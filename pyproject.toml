@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "fraud-detection"
+name = "railhawk"
 version = "0.6.0"
-description = "Enterprise fraud detection — iServeU multi-rail (UPI/AEPS/DMT/Cards/Loans)"
+description = "Real-time ML fraud detection across payment rails — UPI / AEPS / DMT / Cards / Loans"
 requires-python = ">=3.11"
 dependencies = [
     # Data

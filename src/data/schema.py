@@ -1,5 +1,5 @@
 """
-Multi-rail transaction schema for iServeU fraud detection.
+Multi-rail transaction schema for fraud detection.
 
 Rails: UPI · AEPS · DMT · Cards · Loans
 PCI-DSS: no raw PAN, no CVV/CVV2 storage beyond auth.

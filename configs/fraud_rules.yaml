@@ -1,4 +1,4 @@
-# Fraud Rules Engine — iServeU Multi-Rail
+# Fraud Rules Engine — Multi-Rail
 # Hotpatch: reload on SIGHUP (no redeploy needed)
 # Format: rules loaded in order; first HARD_BLOCK wins.
 # SOFT_BLOCK → routes to REVIEW queue (not immediate block).

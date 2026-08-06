@@ -190,7 +190,7 @@ From Layers 1 and 5: `cvv_mismatch_flag`, `three_ds_absent`, `bin_fraud_rate_30d
 
 ---
 
-## Layer 7 — Entity Features (iServeU BC Agent Layer)
+## Layer 7 — Entity Features (BC Agent Layer)
 
 ### BC Agent Risk
 

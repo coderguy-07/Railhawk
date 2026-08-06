@@ -1,5 +1,5 @@
 """
-FastAPI inference server — iServeU Fraud Detection.
+FastAPI inference server — Fraud Detection.
 
 Middleware stack (order matters):
   TrustedHost → RequestID → LatencyLog → Auth → RateLimit → Timeout
@@ -311,7 +311,7 @@ async def lifespan(app: FastAPI):
 # ── App ───────────────────────────────────────────────────────────────────────
 
 app = FastAPI(
-    title="iServeU Fraud Detection API",
+    title="RailHawk API",
     version="0.1.0",
     docs_url="/docs",
     redoc_url=None,

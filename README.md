@@ -1,7 +1,7 @@
-# Fraud Detection — iServeU ML Platform
+# RailHawk
 
-> Enterprise-grade, multi-rail fraud detection system for AEPS · UPI · DMT · Cards.  
-> 600K transactions/day · P95 < 100ms end-to-end · RBI + PCI-DSS compliant.
+> Real-time ML fraud detection across payment rails — UPI · AEPS · DMT · Cards · Loans.  
+> P95 < 100ms · RBI + PCI-DSS compliant · BC agent fraud detection · Apache 2.0
 
 ---
 

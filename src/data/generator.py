@@ -1,5 +1,5 @@
 """
-Synthetic transaction generator for all iServeU rails.
+Synthetic transaction generator for all payment rails.
 
 Amount distribution: log-normal (matches real transaction distributions).
 Timestamp distribution: Poisson arrivals with time-of-day peak weighting.
@@ -93,6 +93,44 @@ MCC_CODES = [
     "5311", "5812", "5691", "6011", "4900", "5945", "5251",
 ]
 
+# Approximate center lat/lon per state (WGS-84)
+STATE_GEO: dict[str, tuple[float, float]] = {
+    "Odisha":         (20.95,  85.10),
+    "West Bengal":    (22.99,  87.85),
+    "Jharkhand":      (23.61,  85.28),
+    "Bihar":          (25.10,  85.31),
+    "Uttar Pradesh":  (26.85,  80.95),
+    "Madhya Pradesh": (22.97,  78.66),
+    "Rajasthan":      (27.02,  74.22),
+    "Maharashtra":    (19.75,  75.71),
+    "Karnataka":      (15.32,  75.71),
+    "Tamil Nadu":     (11.13,  78.66),
+    "Andhra Pradesh": (15.91,  79.74),
+    "Telangana":      (17.12,  79.21),
+    "Gujarat":        (22.26,  71.19),
+    "Punjab":         (31.15,  75.34),
+    "Haryana":        (29.06,  76.09),
+}
+
+# ── Geo helpers ──────────────────────────────────────────────────────────────
+
+def _sample_geo(state: str, jitter: float = 0.8) -> tuple[float, float]:
+    """Return (lat, lon) near state center with Gaussian jitter (degrees)."""
+    base_lat, base_lon = STATE_GEO.get(state, (20.5937, 78.9629))  # India centroid fallback
+    lat = base_lat + random.gauss(0, jitter)
+    lon = base_lon + random.gauss(0, jitter)
+    # Clamp to rough India bounding box
+    lat = max(8.0, min(37.0, lat))
+    lon = max(68.0, min(97.5, lon))
+    return round(lat, 5), round(lon, 5)
+
+
+def _geo_anomaly(current_state: str) -> tuple[float, float]:
+    """Return coords in a geographically distant state (fraud signal)."""
+    distant = [s for s in STATES if s != current_state]
+    return _sample_geo(random.choice(distant), jitter=0.5)
+
+
 # ── Fraud pattern injectors ───────────────────────────────────────────────────
 
 def _inject_aeps_ghost(record: dict) -> dict:
@@ -100,6 +138,8 @@ def _inject_aeps_ghost(record: dict) -> dict:
     record["session_duration_seconds"] = round(random.uniform(1.0, 8.0), 2)
     record["biometric_quality_score"] = 100.0   # always perfect = suspicious
     record["biometric_attempt_count"] = 1
+    # Biometric replay typically executed remotely from a different state
+    record["txn_lat"], record["txn_lon"] = _geo_anomaly(record.get("merchant_state", ""))
     return record
 
 
@@ -115,13 +155,94 @@ def _inject_card_cnp(record: dict) -> dict:
     record["three_ds_result"] = "not_attempted"
     record["cvv_result"] = "no_match"
     record["amount_inr"] = Decimal(str(round(random.uniform(15000, 200000), 2)))
+    # CNP fraud initiated from distant location (card stolen/phished)
+    record["txn_lat"], record["txn_lon"] = _geo_anomaly(record.get("merchant_state", ""))
+    return record
+
+
+def _inject_card_bin_attack(record: dict) -> dict:
+    """BIN attack: rapid small-amount card probing before large withdrawal."""
+    record["amount_inr"] = Decimal(str(round(random.uniform(1.0, 10.0), 2)))
+    record["taps_rapid_succession"] = 1.0
+    record["taps_high_error_rate"] = 1.0
+    record["cvv_result"] = "no_match"
+    return record
+
+
+def _inject_upi_new_vpa_high_amount(record: dict) -> dict:
+    """UPI: new receiver VPA + high amount — Loki rule UPI_001."""
+    record["amount_inr"] = Decimal(str(round(random.uniform(55000, 200000), 2)))
+    # Force new-looking receiver: use a unique hash per record so VPA profile → None → is_new=1
+    record["vpa_receiver_hash"] = _sha256(f"new_vpa_{uuid.uuid4().hex}")
+    return record
+
+
+def _inject_upi_collect_coercion(record: dict) -> dict:
+    """UPI collect: consent granted almost instantly → coerced/automated."""
+    record["channel"] = "upi_collect"
+    record["amount_inr"] = Decimal(str(round(random.uniform(5000, 50000), 2)))
+    # consent within 2s of txn — injected as negative offset handled in base generation
+    record["consent_lag_seconds"] = round(random.uniform(0.5, 2.0), 2)
+    return record
+
+
+def _inject_aeps_agent_high_throughput(record: dict) -> dict:
+    """AEPS agent velocity anomaly: >30 txns/hr on single agent — Loki confirmed."""
+    # Biometric quality high but session slightly longer than ghost (not perfect replay)
+    record["session_duration_seconds"] = round(random.uniform(8.0, 20.0), 2)
+    record["biometric_quality_score"] = round(random.uniform(95.0, 99.4), 1)
+    record["biometric_attempt_count"] = 1
+    record["taps_velocity_spike"] = 1.0
+    return record
+
+
+def _inject_taps_mule_concentration(record: dict) -> dict:
+    """Mule network: single entity receives from many senders — Loki mobile 7977098990/9819017637."""
+    record["taps_concentration"] = 1.0
+    record["taps_velocity_spike"] = 1.0
+    return record
+
+
+def _inject_taps_rapid_succession(record: dict) -> dict:
+    """Rapid succession: burst of txns in seconds — Loki super-switch-mp pattern."""
+    record["taps_rapid_succession"] = 1.0
+    return record
+
+
+def _inject_taps_error_cascade(record: dict) -> dict:
+    """Error cascade: high failure rate = credential testing — Loki super-switch-mp."""
+    record["taps_high_error_rate"] = 1.0
+    record["taps_rapid_succession"] = 1.0
+    return record
+
+
+def _inject_taps_cross_merchant_chaining(record: dict) -> dict:
+    """Cross-merchant fund chaining: circular flow A→B→C."""
+    record["taps_cross_merchant"] = 1.0
+    # Cross-rail propagation: user already flagged on another rail
+    if random.random() < 0.4:
+        record["cross_rail_risk_level"] = 0.5  # WATCH
+    return record
+
+
+def _inject_cross_rail_blocked(record: dict) -> dict:
+    """User blocked on another rail — cross-rail propagation."""
+    record["cross_rail_risk_level"] = 1.0  # HIGH
+    record["taps_velocity_spike"] = 1.0
     return record
 
 
 FRAUD_INJECTORS = {
-    "aeps": [_inject_aeps_ghost],
-    "dmt": [_inject_dmt_structuring],
-    "cards": [_inject_card_cnp],
+    "upi": [_inject_upi_new_vpa_high_amount, _inject_upi_collect_coercion,
+            _inject_taps_mule_concentration, _inject_taps_rapid_succession,
+            _inject_taps_cross_merchant_chaining, _inject_cross_rail_blocked],
+    "aeps": [_inject_aeps_ghost, _inject_aeps_agent_high_throughput,
+             _inject_taps_mule_concentration, _inject_taps_error_cascade],
+    "dmt": [_inject_dmt_structuring, _inject_taps_cross_merchant_chaining,
+            _inject_taps_mule_concentration],
+    "cards": [_inject_card_cnp, _inject_card_bin_attack,
+              _inject_cross_rail_blocked],
+    "loans": [_inject_cross_rail_blocked, _inject_taps_mule_concentration],
 }
 
 
@@ -168,6 +289,8 @@ def _generate_one(
     customer_id = random.choice(customer_pool)
     state = random.choice(STATES)
 
+    txn_lat, txn_lon = _sample_geo(state)
+
     record: dict = {
         "transaction_id": str(uuid.uuid4()),
         "timestamp_utc": ts.isoformat(),
@@ -181,11 +304,21 @@ def _generate_one(
         "merchant_country": "IN",
         "merchant_state": state,
         "merchant_district": f"{state}_district_{random.randint(1, 10)}",
+        "txn_lat": txn_lat,
+        "txn_lon": txn_lon,
         "mcc_code": random.choice(MCC_CODES),
         "merchant_id": _sha256(f"merchant_{random.randint(1, 5000)}"),
         "is_fraud": int(is_fraud),
         "label_source": "synthetic",
         "schema_version": "2.0.0",
+        # TAPS pattern flags — read by build_features_offline(); default 0 (legit)
+        "taps_velocity_spike": 0.0,
+        "taps_concentration": 0.0,
+        "taps_rapid_succession": 0.0,
+        "taps_high_error_rate": 0.0,
+        "taps_cross_merchant": 0.0,
+        # Cross-rail risk — read by build_features_offline()
+        "cross_rail_risk_level": 0.0,
     }
 
     if rail == "upi":
@@ -308,6 +441,20 @@ def generate(
         if col in df.columns:
             df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
 
+    # Ensure TAPS + cross-rail columns are Float64
+    taps_cols = [
+        "taps_velocity_spike", "taps_concentration", "taps_rapid_succession",
+        "taps_high_error_rate", "taps_cross_merchant", "cross_rail_risk_level",
+    ]
+    for col in taps_cols:
+        if col in df.columns:
+            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False).fill_null(0.0))
+
+    # Ensure geo columns are Float64
+    for col in ("txn_lat", "txn_lon"):
+        if col in df.columns:
+            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+
     return df
 
 
@@ -321,6 +468,25 @@ def save(df: pl.DataFrame, output_path: Path) -> None:
         sub = df.filter(pl.col("rail") == rail)
         f = sub["is_fraud"].sum()
         print(f"  {rail:8s}: {len(sub):6,} txns, {f:4,} fraud ({f / len(sub) * 100:.2f}%)")
+    # TAPS signal coverage stats (derived from Loki-confirmed patterns)
+    taps_cols = [
+        "taps_velocity_spike", "taps_concentration", "taps_rapid_succession",
+        "taps_high_error_rate", "taps_cross_merchant",
+    ]
+    print("\n  TAPS signal distribution (fraud cases):")
+    fraud_df = df.filter(pl.col("is_fraud") == 1)
+    for col in taps_cols:
+        if col in df.columns:
+            n = int(fraud_df[col].sum())
+            pct = n / len(fraud_df) * 100 if len(fraud_df) > 0 else 0.0
+            print(f"    {col}: {n:,} ({pct:.1f}% of fraud)")
+
+    # Geo coverage
+    if "txn_lat" in df.columns:
+        null_geo = df["txn_lat"].is_null().sum()
+        lat_range = (round(df["txn_lat"].min(), 3), round(df["txn_lat"].max(), 3))
+        lon_range = (round(df["txn_lon"].min(), 3), round(df["txn_lon"].max(), 3))
+        print(f"\n  Geo coverage: lat {lat_range}, lon {lon_range}, nulls={null_geo}")
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

@@ -2,7 +2,7 @@
 
 > Back to [README](../README.md) · See also: [Architecture](architecture.md) · [Compliance](compliance.md)
 
-**Base URL:** `http://localhost:8000` (dev) / `https://fraud.iserveU.internal` (prod)  
+**Base URL:** `http://localhost:8000` (dev) / `https://fraud.yourdomain.example` (prod)  
 **Auth:** Bearer token in `Authorization` header  
 **Protocol:** HTTPS TLS 1.2+ in production  
 **Timeout:** Hard 200ms server-side cutoff

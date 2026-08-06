@@ -1,7 +1,7 @@
 # =============================================================================
 # fraud_detection/.gitlab-ci.yml
 #
-# GitLab CI/CD pipeline for the fraud detection ML service (iServeU).
+# GitLab CI/CD pipeline for the fraud detection ML service.
 #
 # IMPORTANT: This pipeline assumes $CI_PROJECT_DIR is the outer ML_models/
 # workspace root, with fraud_detection/ as a subdirectory (git submodule).
