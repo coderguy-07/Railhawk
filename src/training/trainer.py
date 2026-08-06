@@ -43,6 +43,7 @@ from fraud_detection.src.models.lstm_model import (
     SEQUENCE_FEATURES, SEQ_LEN, FraudLSTM, export_onnx, train_lstm,
 )
 from fraud_detection.src.models.xgboost_model import XGBoostFraudModel
+from fraud_detection.src.features.engineering import build_features_offline
 from fraud_detection.src.training.evaluator import evaluate, log_to_mlflow
 from fraud_detection.src.training.optimizer import run_hpo
 from fraud_detection.src.training.splitter import temporal_split
@@ -176,6 +177,19 @@ def train(
 
     df = pl.concat([pl.read_parquet(f) for f in parquet_files])
     log.info("data_loaded", rows=len(df), fraud_rate=round(float(df["is_fraud"].mean()), 5))
+
+    # Inline feature materialization: detect raw Parquet (no engineered features)
+    # by checking for `amount_log` — present in every materialized row.
+    if "amount_log" not in df.columns:
+        log.info("materializing_features", rows=len(df))
+        rows = df.to_dicts()
+        materialized = [build_features_offline(r) for r in rows]
+        meta_cols_present = {c: df[c].to_list() for c in _META_COLS if c in df.columns}
+        feat_df = pl.DataFrame(materialized)
+        for col, vals in meta_cols_present.items():
+            feat_df = feat_df.with_columns(pl.Series(col, vals))
+        df = feat_df
+        log.info("features_materialized", n_features=len(materialized[0]) if materialized else 0)
 
     train_df, val_df, test_df = temporal_split(df, timestamp_col="timestamp_utc")
     log.info("split_done", train=len(train_df), val=len(val_df), test=len(test_df))

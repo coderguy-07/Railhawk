@@ -25,6 +25,7 @@ from fraud_detection.src.features.behavioral import (
     compute_beneficiary_behavioral_features,
     compute_device_behavioral_features,
 )
+from fraud_detection.src.features.beneficiary import extract_beneficiary_features
 from fraud_detection.src.features.cross_entity import fetch_pair_features
 from fraud_detection.src.features.device import compute_device_features
 from fraud_detection.src.features.dmt import compute_dmt_features
@@ -259,6 +260,11 @@ async def build_features_online(
     all_features.update(compute_beneficiary_behavioral_features(
         tier2_profiles.get("beneficiary", {})
     ))
+    all_features.update(extract_beneficiary_features(
+        bene_profile=tier2_profiles.get("beneficiary", {}),
+        sender_id=req.customer_id_hash,
+        transfer_amount_inr=float(req.amount_inr),
+    ))
 
     # Layer 8: cross-entity pairs (from cross_entity.py — already fetched)
     # (pair features fetched separately via fetch_pair_features and merged here)
@@ -304,6 +310,16 @@ _VELOCITY_ZERO: dict[str, float] = {
     **{f"user_amount_max_{w}": 0.0 for w in ("1h", "24h")},
     **{f"agent_txn_count_{w}": 0.0 for w in ("30m", "1h", "4h", "24h")},
     **{f"agent_unique_customers_{w}": 0.0 for w in ("1h", "4h", "24h")},
+    # Cross-entity pair features (Layer 8) — zero offline (no Redis)
+    "pair_card_agent_txn_count": 0.0,
+    "pair_card_agent_fraud_count": 0.0,
+    "pair_card_agent_risk_score": 0.0,
+    "pair_device_aadhaar_txn_count": 0.0,
+    "pair_device_aadhaar_fraud_count": 0.0,
+    "pair_device_aadhaar_risk_score": 0.0,
+    "pair_agent_bene_txn_count": 0.0,
+    "pair_agent_bene_fraud_count": 0.0,
+    "pair_agent_bene_risk_score": 0.0,
 }
 
 
@@ -463,6 +479,11 @@ def build_features_offline(row: dict[str, Any]) -> dict[str, float]:
         device_profile=None,
     ))
     all_features.update(compute_beneficiary_behavioral_features({}))
+    all_features.update(extract_beneficiary_features(
+        bene_profile={},
+        sender_id=row.get("customer_id_hash"),
+        transfer_amount_inr=float(row.get("amount_inr") or 0.0),
+    ))
 
     # ── Layer 9: cross-rail + TAPS (pre-joined in training data if available) ─
     all_features["cross_rail_risk_level"] = float(row.get("cross_rail_risk_level") or 0.0)

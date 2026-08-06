@@ -25,7 +25,9 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from fraud_detection.src.cross_rail.propagator import propagate_decision
 from fraud_detection.src.data.schema import TransactionScoreRequest, TransactionScoreResponse
+from fraud_detection.src.features.cross_entity import fetch_pair_features
 from fraud_detection.src.features.engineering import build_features_online
 from fraud_detection.src.models.fraud_ring_gnn import FraudRingDetector
 from fraud_detection.src.features.velocity import (
@@ -37,6 +39,7 @@ from fraud_detection.src.features.velocity import (
     query_user_velocity,
 )
 from fraud_detection.src.inference.predictor import score
+from fraud_detection.src.monitoring.metrics_tracker import AMOUNT_SCORED, DECISIONS_TOTAL
 
 log = structlog.get_logger(__name__)
 router = APIRouter()
@@ -96,18 +99,27 @@ async def score_transaction(
                 vpa_hash=req.vpa_sender_hash,
                 mobile_hash=req.customer_id_hash,
             )
+            pair_task = fetch_pair_features(
+                redis,
+                card_id=req.card_token,
+                agent_id=req.agent_id,
+                device_id=req.device_id_hash,
+                aadhaar_last4=req.aadhaar_last4,
+                bene_id=req.beneficiary_account_hash,
+            )
 
-            (tier2_profiles, confidence), card_vel, agent_vel, user_vel, taps_patterns = (
+            (tier2_profiles, confidence), card_vel, agent_vel, user_vel, taps_patterns, pair_features = (
                 await asyncio.gather(
-                    profiles_task, velocity_task, agent_vel_task, user_vel_task, taps_task
+                    profiles_task, velocity_task, agent_vel_task, user_vel_task, taps_task, pair_task
                 )
             )
-            velocity_features = {**card_vel, **agent_vel, **user_vel}
+            velocity_features = {**card_vel, **agent_vel, **user_vel, **pair_features}
 
     except asyncio.TimeoutError:
         log.warning("feature_fetch_timeout", txn_id=req.transaction_id)
         tier2_profiles = {}
         velocity_features = {}
+        taps_patterns = {}
         confidence = "LOW"
 
     # ── 2. IP enrichment (MaxMind, cache hit ~0ms) ────────────────────────────
@@ -156,7 +168,27 @@ async def score_transaction(
     result["transaction_id"] = req.transaction_id
     result["confidence"] = confidence
 
-    # ── 5b. GNN fraud-ring detection — async post-decision, BLOCK only ────────
+    # ── 5b. Prometheus counters ───────────────────────────────────────────────
+    decision = result["decision"]
+    DECISIONS_TOTAL.labels(
+        decision=decision, rail=req.rail, confidence=result["confidence"]
+    ).inc()
+    AMOUNT_SCORED.labels(decision=decision, rail=req.rail).inc(float(req.amount_inr))
+
+    # ── 5c. Cross-rail risk propagation (fire-and-forget) ─────────────────────
+    if decision in ("BLOCK", "REVIEW"):
+        triggered = result.get("rules_triggered") or []
+        reason_code = triggered[0]["reason_code"] if triggered else decision
+        asyncio.ensure_future(propagate_decision(
+            redis=redis,
+            decision=decision,
+            aadhaar_hash=req.aadhaar_last4 or req.customer_id_hash,
+            triggered_rail=req.rail,
+            reason_code=reason_code,
+            txn_id=req.transaction_id,
+        ))
+
+    # ── 5d. GNN fraud-ring detection — async post-decision, BLOCK only ────────
     if result.get("decision") == "BLOCK" and registry.gnn is not None:
         asyncio.ensure_future(_run_gnn_post_decision(
             gnn=registry.gnn,
