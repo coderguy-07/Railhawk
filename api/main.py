@@ -31,6 +31,7 @@ from fraud_detection.api.routes import admin, health, transaction
 from fraud_detection.src.features.enrichment import MaxMindClient
 from fraud_detection.src.models.agent_risk_model import AgentRiskModel
 from fraud_detection.src.models.dmt_mule_detector import MuleDetector
+from fraud_detection.src.monitoring.agent_monitor import run_agent_monitor_cycle
 from fraud_detection.src.inference.decision_engine import reload_thresholds
 from fraud_detection.src.features.store import FeatureStore
 from fraud_detection.src.inference.predictor import ModelRegistry
@@ -253,8 +254,54 @@ async def lifespan(app: FastAPI):
 
     log.info("startup_complete", models_ready=registry.is_ready())
 
+    # Agent monitor background loop — every 15 min, non-blocking, fail-open
+    _AGENT_MONITOR_INTERVAL = int(os.getenv("AGENT_MONITOR_INTERVAL_SECS", "900"))
+    _AGENT_MONITOR_LOOKBACK = int(os.getenv("AGENT_MONITOR_LOOKBACK_HOURS", "24"))
+    _AGENT_MONITOR_LIMIT = int(os.getenv("AGENT_MONITOR_MAX_AGENTS", "500"))
+
+    async def _agent_monitor_loop() -> None:
+        await asyncio.sleep(30)  # brief startup delay
+        while True:
+            try:
+                agent_ids: list[str] = []
+                if state.pg_pool:
+                    async with state.pg_pool.acquire() as conn:
+                        rows = await conn.fetch(
+                            """
+                            SELECT DISTINCT agent_id
+                            FROM transactions
+                            WHERE timestamp_utc >= NOW() - ($1 || ' hours')::interval
+                              AND agent_id IS NOT NULL
+                            LIMIT $2
+                            """,
+                            str(_AGENT_MONITOR_LOOKBACK),
+                            _AGENT_MONITOR_LIMIT,
+                        )
+                        agent_ids = [r["agent_id"] for r in rows]
+
+                if agent_ids:
+                    high_risk = await run_agent_monitor_cycle(redis, agent_ids)
+                    log.info(
+                        "agent_monitor_cycle_done",
+                        checked=len(agent_ids),
+                        high_risk=len(high_risk),
+                    )
+                else:
+                    log.debug("agent_monitor_no_agents_found")
+            except Exception as exc:
+                log.warning("agent_monitor_loop_error", error=str(exc))
+
+            await asyncio.sleep(_AGENT_MONITOR_INTERVAL)
+
+    monitor_task = asyncio.create_task(_agent_monitor_loop())
+
     yield
 
+    monitor_task.cancel()
+    try:
+        await monitor_task
+    except asyncio.CancelledError:
+        pass
     await redis.aclose()
     if state.pg_pool:
         await state.pg_pool.close()
