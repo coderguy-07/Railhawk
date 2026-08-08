@@ -1,0 +1,75 @@
+name: Feature Request
+description: Propose a new feature or enhancement for RailHawk
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, search existing issues to avoid duplicates.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What problem does this solve? What is missing today?
+      placeholder: "There is no velocity feature for DMT beneficiary IFSC — cross-district rapid transfers go undetected."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the change you'd like to see. Be as specific as possible.
+      placeholder: "Add a feature `dmt_ifsc_state_switches_24h` that counts distinct beneficiary states seen within 24 hours for a given sender."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: rail
+    attributes:
+      label: Rail / Component Affected
+      multiple: true
+      options:
+        - UPI
+        - AEPS
+        - DMT
+        - Cards
+        - Loans
+        - Utility
+        - Rules Engine
+        - Feature Pipeline
+        - Training / MLflow
+        - API / Inference
+        - Monitoring / Grafana
+        - CI / Infra
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: compliance
+    attributes:
+      label: Compliance Considerations
+      description: Does this feature touch card data (PCI-DSS), biometrics (Aadhaar Act), or audit trails (PMLA/RBI)? If yes, describe how you'd handle it.
+      placeholder: "This feature only uses IFSC codes — no PAN or biometric data involved."
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: What other approaches did you consider, and why did you choose this one?
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before submitting
+      options:
+        - label: I have searched existing issues and this is not a duplicate.
+          required: true
+        - label: I have considered compliance implications (PCI-DSS / Aadhaar Act / PMLA).
+          required: true

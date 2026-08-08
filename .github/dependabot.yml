@@ -1,0 +1,56 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "Asia/Kolkata"
+    target-branch: main
+    open-pull-requests-limit: 10
+    groups:
+      ml-deps:
+        patterns:
+          - "lightgbm"
+          - "xgboost"
+          - "catboost"
+          - "torch"
+          - "torchvision"
+          - "scikit-learn"
+          - "optuna"
+          - "shap"
+          - "mlflow"
+      api-deps:
+        patterns:
+          - "fastapi"
+          - "uvicorn"
+          - "pydantic"
+          - "starlette"
+          - "httpx"
+          - "redis"
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+      security-deps:
+        patterns:
+          - "bandit"
+          - "pip-audit"
+          - "detect-secrets"
+          - "safety"
+    labels:
+      - "dependencies"
+      - "chore"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "Asia/Kolkata"
+    target-branch: main
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"

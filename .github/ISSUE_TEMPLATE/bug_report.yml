@@ -1,0 +1,110 @@
+name: Bug Report
+description: Report a reproducible bug in RailHawk
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Fill in as much detail as possible — it helps us reproduce and fix it faster.
+
+        **Security vulnerability?** Please do NOT use this form. Use [GitHub Security Advisories](https://github.com/coderguy-07/Railhawk/security/advisories/new) instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of the bug.
+      placeholder: "When I submit a UPI score request with X, the response returns Y instead of Z."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to trigger the bug.
+      placeholder: |
+        1. Start the API with `uvicorn api.main:app`
+        2. POST /v1/transaction/score with payload: `{...}`
+        3. Observe response: `{...}`
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behaviour
+      description: What should have happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behaviour
+      description: What actually happened? Include full error messages and stack traces.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: rail
+    attributes:
+      label: Payment Rail Affected
+      description: Which rail(s) does this bug affect?
+      multiple: true
+      options:
+        - UPI
+        - AEPS
+        - DMT
+        - Cards
+        - Loans
+        - Utility
+        - All rails
+        - Not rail-specific (API / rules / training / infra)
+    validations:
+      required: true
+
+  - type: input
+    id: python_version
+    attributes:
+      label: Python Version
+      placeholder: "e.g. 3.11.9"
+    validations:
+      required: true
+
+  - type: input
+    id: railhawk_version
+    attributes:
+      label: RailHawk Version / Commit
+      placeholder: "e.g. v0.6.0 or git SHA abc1234"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      placeholder: "e.g. Ubuntu 22.04, macOS 14, Windows 11"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste relevant log output. Please redact any PAN, CVV, Aadhaar, or personal data before posting.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before submitting
+      options:
+        - label: I have searched existing issues and this is not a duplicate.
+          required: true
+        - label: I have redacted any PAN, CVV, Aadhaar numbers, or other sensitive data from logs above.
+          required: true
+        - label: This is a bug, not a security vulnerability (security vulns go to Security Advisories).
+          required: true
