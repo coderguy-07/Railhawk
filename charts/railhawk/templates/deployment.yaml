@@ -1,0 +1,68 @@
+# TODO: Complete Deployment manifest for railhawk API pods.
+# Current status: skeleton only — not production-ready.
+# Tracked in ROADMAP.md → v0.7.0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "railhawk.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "railhawk.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "railhawk.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "railhawk.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- toYaml .Values.podAnnotations | nindent 8 }}
+    spec:
+      containers:
+        - name: railhawk
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          # TODO: liveness + readiness probes
+          # livenessProbe:
+          #   httpGet:
+          #     path: /health/live
+          #     port: http
+          #   initialDelaySeconds: 30
+          #   periodSeconds: 10
+          # readinessProbe:
+          #   httpGet:
+          #     path: /health/ready
+          #     port: http
+          #   initialDelaySeconds: 10
+          #   periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          env:
+            - name: LOG_LEVEL
+              value: {{ .Values.env.LOG_LEVEL | quote }}
+            # TODO: wire Redis + Postgres connection strings from secrets
+            # - name: REDIS_URL
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: {{ .Values.existingSecret | default "railhawk-secrets" }}
+            #       key: REDIS_URL
+          # TODO: mount model artifact volume
+          # volumeMounts:
+          #   - name: model-artifacts
+          #     mountPath: /app/mlruns/artifacts
+      # volumes:
+      #   - name: model-artifacts
+      #     persistentVolumeClaim:
+      #       claimName: {{ include "railhawk.fullname" . }}-models
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.tolerations | nindent 8 }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}

@@ -1,0 +1,20 @@
+# TODO: Validate PVC access modes against your storage class.
+# ReadWriteMany required if replicas > 1 share the same model artifacts.
+{{- if .Values.modelStorage.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "railhawk.fullname" . }}-models
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "railhawk.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.modelStorage.accessMode }}
+  resources:
+    requests:
+      storage: {{ .Values.modelStorage.size }}
+  {{- if .Values.modelStorage.storageClassName }}
+  storageClassName: {{ .Values.modelStorage.storageClassName }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,80 @@
+# Default values for railhawk.
+# Override with: helm install railhawk ./charts/railhawk -f my-values.yaml
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/coderguy-07/railhawk
+  pullPolicy: IfNotPresent
+  tag: ""  # defaults to Chart.appVersion
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 8000
+
+# Horizontal Pod Autoscaler
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits:
+    cpu: "2000m"
+    memory: "4Gi"
+
+# Model artifact storage (PVC for mlruns/artifacts/)
+modelStorage:
+  enabled: true
+  storageClassName: ""  # use cluster default
+  size: 10Gi
+  accessMode: ReadWriteMany  # shared across replicas
+
+# Redis (internal — disable if using an external Redis)
+redis:
+  enabled: true
+  host: ""        # set if using external Redis
+  port: 6379
+  password: ""    # set via secret in production
+
+# PostgreSQL (internal — disable if using external Postgres)
+postgres:
+  enabled: true
+  host: ""        # set if using external Postgres
+  port: 5432
+  database: fraud_detection
+  user: fraud
+  password: ""    # set via secret in production
+
+# Application environment variables (non-secret)
+env:
+  LOG_LEVEL: "INFO"
+  WORKERS: "2"
+  UVICORN_LOOP: "uvloop"
+  UVICORN_HTTP: "httptools"
+
+# Secret environment variables — reference existing K8s Secret
+# Create secret: kubectl create secret generic railhawk-secrets \
+#   --from-literal=REDIS_PASSWORD=... --from-literal=DB_PASSWORD=...
+existingSecret: ""
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8000"
+  prometheus.io/path: "/metrics"
+
+serviceAccount:
+  create: false
+  name: ""

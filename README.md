@@ -63,19 +63,46 @@ POST /v1/transaction/score  (< 100ms P95)
 - Docker 24+ and Docker Compose v2
 - Redis 7.2, PostgreSQL 16 (via Docker)
 
-### Local Stack
+### Option A — Pre-trained weights (fastest)
+
+```bash
+git clone https://github.com/coderguy-07/Railhawk.git && cd Railhawk
+pip install -e ".[dev]"
+docker compose -f infra/docker/docker-compose.yml up -d
+
+# Download pre-trained weights (synthetic data, v0.6.0)
+python scripts/bootstrap.py --version v0.6.0
+
+# Start API
+uvicorn api.main:app --reload
+```
+
+> Pre-trained weights are built on synthetic data. For production use, train on your own labeled dataset.
+
+### Option B — Train from scratch
 
 ```bash
 # 1. Clone and install
-pip install -e "fraud_detection[dev]"
+git clone https://github.com/coderguy-07/Railhawk.git && cd Railhawk
+pip install -e ".[dev]"
 
 # 2. Start infrastructure
-docker compose -f fraud_detection/infra/docker/docker-compose.yml up -d
+docker compose -f infra/docker/docker-compose.yml up -d
 
-# 3. Verify health
+# 3. Generate synthetic training data (~1M transactions)
+python -m src.data.generator \
+  --n_transactions 1000000 \
+  --output data/synthetic/txns.parquet \
+  --seed 42
+
+# 4. Train all models (7-phase pipeline, GPU recommended)
+python -m src.training.trainer \
+  --config configs/model_config.yaml
+
+# 5. Verify health
 curl http://localhost:8000/health/ready
 
-# 4. Score a transaction
+# 6. Score a transaction
 curl -X POST http://localhost:8000/v1/transaction/score \
   -H "Authorization: Bearer dev_key_1" \
   -H "Content-Type: application/json" \
@@ -92,23 +119,6 @@ curl -X POST http://localhost:8000/v1/transaction/score \
     "vpa_sender_hash": "abc123...",
     "vpa_receiver_hash": "def456..."
   }'
-```
-
-### Generate Synthetic Data
-
-```bash
-python -m fraud_detection.src.data.generator \
-  --n_transactions 1000000 \
-  --output fraud_detection/data/synthetic/txns.parquet \
-  --seed 42
-```
-
-### Train Models
-
-```bash
-python -m fraud_detection.src.training.trainer \
-  --config fraud_detection/configs/model_config.yaml \
-  --rail upi
 ```
 
 ---

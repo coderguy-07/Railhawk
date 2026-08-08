@@ -1,0 +1,21 @@
+apiVersion: v2
+name: railhawk
+description: Real-time ML fraud detection across payment rails — UPI · AEPS · DMT · Cards · Loans
+type: application
+version: 0.1.0
+appVersion: "0.6.0"
+keywords:
+  - fraud-detection
+  - machine-learning
+  - upi
+  - aeps
+  - fintech
+  - india
+home: https://github.com/coderguy-07/Railhawk
+sources:
+  - https://github.com/coderguy-07/Railhawk
+maintainers:
+  - name: coderguy-07
+    url: https://github.com/coderguy-07
+annotations:
+  artifacthub.io/license: Apache-2.0

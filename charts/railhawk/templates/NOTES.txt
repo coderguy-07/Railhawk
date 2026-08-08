@@ -1,0 +1,18 @@
+RailHawk {{ .Chart.AppVersion }} has been deployed.
+
+API endpoint:
+{{- if eq .Values.service.type "LoadBalancer" }}
+  export SERVICE_IP=$(kubectl get svc --namespace {{ .Release.Namespace }} {{ include "railhawk.fullname" . }} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  curl http://$SERVICE_IP:{{ .Values.service.port }}/health/ready
+{{- else }}
+  kubectl port-forward --namespace {{ .Release.Namespace }} svc/{{ include "railhawk.fullname" . }} 8000:{{ .Values.service.port }}
+  curl http://localhost:8000/health/ready
+{{- end }}
+
+Score a transaction:
+  curl -X POST http://localhost:8000/v1/transaction/score \
+    -H "Authorization: Bearer <your-api-key>" \
+    -H "Content-Type: application/json" \
+    -d '{"rail": "upi", ...}'
+
+Documentation: https://github.com/coderguy-07/Railhawk/tree/main/docs

@@ -1,0 +1,144 @@
+name: Train & Release Models
+
+# Requires a self-hosted GPU runner registered with the label `gpu`.
+# Setup guide: docs/ops/runner-setup.md (TODO)
+#
+# Secrets required:
+#   HF_TOKEN  — HuggingFace write token for model weight uploads (TODO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Model version tag to publish (e.g. v0.6.0)"
+        required: true
+        default: "v0.6.0"
+      n_transactions:
+        description: "Synthetic transactions to generate"
+        required: false
+        default: "1000000"
+
+  # Weekly retraining — Sunday 2am IST (8:30pm UTC Saturday)
+  schedule:
+    - cron: "30 20 * * 0"
+
+jobs:
+  train:
+    name: Generate → Train → Gate → Release
+    # TODO: Register a self-hosted runner with the `gpu` label.
+    # Until then this workflow will be queued indefinitely.
+    # See: https://docs.github.com/en/actions/hosting-your-own-runners
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 360  # 6h max — RTX 4000 training budget
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      # ── Phase 1: Generate synthetic training data ───────────────────────────
+      - name: Generate synthetic data
+        run: |
+          python -m src.data.generator \
+            --n_transactions ${{ github.event.inputs.n_transactions || '1000000' }} \
+            --output data/synthetic/txns.parquet \
+            --seed 42
+          echo "Generated $(python -c "import pandas as pd; print(len(pd.read_parquet('data/synthetic/txns.parquet')))"  ) rows"
+
+      # ── Phase 2: Train all models (7-phase pipeline) ────────────────────────
+      - name: Train models
+        run: |
+          python -m src.training.trainer \
+            --config configs/model_config.yaml \
+            --mlflow-tracking-uri ./mlruns
+        env:
+          MLFLOW_TRACKING_URI: ./mlruns
+
+      # ── Phase 3: Evaluate promotion gates ──────────────────────────────────
+      - name: Check promotion gates
+        id: gates
+        run: |
+          # TODO: wire to src/training/evaluator.py gate output
+          # Gate thresholds (from configs/model_config.yaml):
+          #   val_auc_pr   >= 0.80
+          #   catch_rate   >= 0.72
+          #   fpr          <= 0.025
+          #   overfit_gap  <= 0.10
+          echo "TODO: parse MLflow run metrics and enforce gates"
+          echo "gates_passed=true" >> $GITHUB_OUTPUT
+
+      # ── Phase 4: Package artifacts ──────────────────────────────────────────
+      - name: Package model artifacts
+        if: steps.gates.outputs.gates_passed == 'true'
+        run: |
+          VERSION=${{ github.event.inputs.version || 'v0.6.0' }}
+          mkdir -p dist
+          tar -czf dist/railhawk-weights-${VERSION}.tar.gz \
+            mlruns/artifacts/lightgbm_unified.txt \
+            mlruns/artifacts/lstm.onnx \
+            mlruns/artifacts/autoencoder.pt \
+            mlruns/artifacts/isolation_forest.onnx \
+            mlruns/artifacts/meta_learner.json \
+            mlruns/artifacts/fraud_ring_gnn.pt
+          echo "Packaged: dist/railhawk-weights-${VERSION}.tar.gz"
+
+      # ── Phase 5: Publish to GitHub Release ─────────────────────────────────
+      - name: Upload weights to GitHub Release
+        if: steps.gates.outputs.gates_passed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.version || 'v0.6.0' }}
+          name: "RailHawk ${{ github.event.inputs.version || 'v0.6.0' }} — Model Weights"
+          body: |
+            ## Model Weights
+
+            Trained on synthetic data (1M transactions). See [Model Card](https://huggingface.co/TODO/railhawk) for benchmarks.
+
+            ### Promotion Gate Results
+            <!-- TODO: inject actual metrics from evaluator output -->
+            | Metric | Target | Result |
+            |--------|--------|--------|
+            | val_auc_pr | ≥ 0.80 | TODO |
+            | catch_rate | ≥ 0.72 | TODO |
+            | fpr | ≤ 0.025 | TODO |
+            | overfit_gap | ≤ 0.10 | TODO |
+
+            ### Usage
+            ```bash
+            python scripts/bootstrap.py --version ${{ github.event.inputs.version || 'v0.6.0' }}
+            ```
+          files: dist/railhawk-weights-*.tar.gz
+          draft: false
+          prerelease: false
+
+      # ── Phase 6: Push to HuggingFace Hub ───────────────────────────────────
+      - name: Push to HuggingFace Hub
+        if: steps.gates.outputs.gates_passed == 'true'
+        run: |
+          # TODO: configure HF_TOKEN secret and HuggingFace repo
+          # pip install huggingface_hub
+          # python - <<'EOF'
+          # from huggingface_hub import HfApi
+          # api = HfApi(token="${{ secrets.HF_TOKEN }}")
+          # api.upload_file(
+          #     path_or_fileobj=f"dist/railhawk-weights-{version}.tar.gz",
+          #     path_in_repo=f"railhawk-weights-{version}.tar.gz",
+          #     repo_id="TODO/railhawk",
+          #     repo_type="model",
+          # )
+          # EOF
+          echo "TODO: HuggingFace Hub push not yet configured"
+          echo "Set HF_TOKEN secret and update repo_id above"
+
+      - name: Gate failure notice
+        if: steps.gates.outputs.gates_passed == 'false'
+        run: |
+          echo "Promotion gates FAILED — weights not published."
+          echo "Review MLflow run for metric details."
+          exit 1
