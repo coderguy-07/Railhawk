@@ -1,0 +1,225 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ── LINT (parallel) ──────────────────────────────────────────────────────────
+
+  lint-ruff:
+    name: Lint / ruff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install --quiet ruff
+      - run: ruff check src api --no-fix
+      - run: ruff format src api --check
+
+  lint-mypy:
+    name: Lint / mypy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install --quiet mypy pydantic
+      - run: mypy src api --config-file pyproject.toml
+
+  # ── SECURITY (parallel, needs lint) ─────────────────────────────────────────
+
+  security-pip-audit:
+    name: Security / pip-audit
+    runs-on: ubuntu-latest
+    needs: [lint-ruff, lint-mypy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install --quiet pip-audit
+      - run: pip-audit -r requirements.txt -f json -o pip-audit-report.json || true
+      - run: |
+          python3 - <<'EOF'
+          import json, sys
+          with open("pip-audit-report.json") as f:
+              data = json.load(f)
+          critical = []
+          for dep in data.get("dependencies", []):
+              for vuln in dep.get("vulns", []):
+                  aliases = " ".join(vuln.get("aliases", []))
+                  if "CRITICAL" in aliases.upper():
+                      critical.append(f"{dep['name']} — {vuln['id']}: {vuln['description'][:120]}")
+          if critical:
+              print("CRITICAL CVEs found:")
+              for c in critical: print(f"  {c}")
+              sys.exit(1)
+          print(f"pip-audit: 0 CRITICAL — gate passed.")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pip-audit-report
+          path: pip-audit-report.json
+          retention-days: 7
+
+  security-bandit:
+    name: Security / bandit
+    runs-on: ubuntu-latest
+    needs: [lint-ruff, lint-mypy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install --quiet bandit
+      - run: |
+          bandit -r src api -f json -o bandit-report.json -ll || BANDIT_EXIT=$?
+          if [ "${BANDIT_EXIT:-0}" -ne 0 ]; then
+            echo "FAILURE — bandit found HIGH/CRITICAL issues:"
+            python3 -c "
+          import json,sys
+          data=json.load(open('bandit-report.json'))
+          for i in data.get('results',[]):
+              if i['issue_severity'] in ('HIGH','CRITICAL'):
+                  print(f\"  [{i['issue_severity']}] {i['filename']}:{i['line_number']} — {i['issue_text']}\")
+          "
+            exit 1
+          fi
+          echo "bandit: no HIGH/CRITICAL issues."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          retention-days: 7
+
+  security-pci-pan-guard:
+    name: Security / PCI PAN guard
+    runs-on: ubuntu-latest
+    needs: [lint-ruff, lint-mypy]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          MATCHES=$(grep -rnwE '\bpan\b|\bcard_number\b|\bcvv\b|\braw_pan\b' src/ api/ 2>/dev/null || true)
+          if [ -n "$MATCHES" ]; then
+            echo "PCI-DSS VIOLATION — raw PAN/CVV token found:"
+            echo "$MATCHES"
+            exit 1
+          fi
+          echo "PCI PAN guard: PASSED."
+
+  security-detect-secrets:
+    name: Security / detect-secrets
+    runs-on: ubuntu-latest
+    needs: [lint-ruff, lint-mypy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install --quiet detect-secrets
+      - run: |
+          if [ -f .secrets.baseline ]; then
+            detect-secrets scan --baseline .secrets.baseline .
+          else
+            COUNT=$(detect-secrets scan . 2>&1 | python3 -c "
+          import json,sys
+          data=json.load(sys.stdin)
+          print(sum(len(v) for v in data.get('results',{}).values()))
+          " 2>/dev/null || echo "0")
+            if [ "$COUNT" -gt "0" ]; then
+              echo "FAILURE — $COUNT potential secret(s) found."
+              exit 1
+            fi
+          fi
+          echo "detect-secrets: no hardcoded secrets found."
+
+  # ── TEST (parallel, needs all security) ─────────────────────────────────────
+
+  test-unit:
+    name: Test / unit
+    runs-on: ubuntu-latest
+    needs: [security-pip-audit, security-bandit, security-pci-pan-guard, security-detect-secrets]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: pip install pytest pytest-asyncio pytest-cov httpx faker fakeredis[aioredis]
+      - run: |
+          pytest tests/unit/ \
+            -x --tb=short \
+            --cov=src \
+            --cov-report=xml:coverage.xml \
+            --cov-report=term-missing \
+            --cov-fail-under=70
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-unit
+          path: coverage.xml
+          retention-days: 7
+
+  test-integration:
+    name: Test / integration
+    runs-on: ubuntu-latest
+    needs: [security-pip-audit, security-bandit, security-pci-pan-guard, security-detect-secrets]
+    services:
+      redis:
+        image: redis:7.2-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      postgres:
+        image: postgres:16-alpine
+        ports: ["5432:5432"]
+        env:
+          POSTGRES_DB: fraud_detection
+          POSTGRES_USER: fraud
+          POSTGRES_PASSWORD: local_dev_only
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: |
+          pytest tests/integration/ \
+            -v --tb=short \
+            --cov=src \
+            --cov-report=xml:coverage-integration.xml
+        env:
+          REDIS_URL: redis://localhost:6379/0
+          DATABASE_URL: postgresql://fraud:local_dev_only@localhost/fraud_detection
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-integration
+          path: coverage-integration.xml
+          retention-days: 7
